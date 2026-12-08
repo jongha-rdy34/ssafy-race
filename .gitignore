@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+*.log
+# C++ 빌드 산출물 (템플릿에 포함된 DrivingInterface.dll 은 제외하지 않음)
+templates/Template_Cpp/Bot_Cpp/x64/
+templates/Template_Cpp/Bot_Cpp/.vs/
