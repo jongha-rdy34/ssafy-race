@@ -9,7 +9,7 @@
 - `control_driving(car_controls, sensing_info)`가 0.1초마다 호출된다.
 
 ## 절대 규칙 (위반 시 실격)
-1. 수정은 `my_car.py`만. 그 안에서도 import 구문, `__init__`의 편집 영역, `control_driving` 내부만 고친다.
+1. 수정은 `my_car.py`만 (아래 '작업 방식'의 지정 파일). 그 안에서도 import 구문, `__init__`의 편집 영역, `control_driving` 내부만 고친다.
    custom 함수/클래스는 `my_car.py` 안에 추가해도 된다.
 2. 부모 클래스 변수는 `self.half_road_limit`만 쓴다. `self.way_points`, `self.all_obstacles`,
    `self.obstacle_points`, `self.client`, `self.opponent_cars` 등은 읽지도 말고, 그 값을 하드코딩하지도 않는다.
@@ -47,17 +47,23 @@
 ## 작업 방식
 - 한 번에 한 가지 기능만 바꾼다(예: 코너 감속, 장애물 회피, 충돌 복구).
 - 상수(튜닝값)는 `__init__`에 이름 붙여 모아 둔다.
-- 수정 대상은 `bot_python/my_car.py` 하나다. `templates/`, `docs/`, `downloads/`, `settings/`는 읽기 전용.
-- 변경 후 반드시 아래 두 검사를 저장소 루트에서 돌리고 결과를 보고에 붙인다.
+- **수정 대상은 사용자가 지정한 파일 하나뿐이다.** 지정이 없으면 먼저 묻는다.
+  - 탐색 단계: 담당자의 `bot_python/<이니셜>ver/my_car.py` (KJHver, LJAver, SJMver)
+  - 통합·고도화 단계: `bot_python/my_car.py` (통합본 = 정규 리그 제출본)
+  - 다른 팀원의 버전 폴더는 참고용으로 읽기만 한다. 고치거나 내 폴더로 통째로 복사하지 않는다.
+  - `bot_python/DrivingInterface/`, `templates/`, `docs/`, `downloads/`, `settings/`는 읽기 전용.
+- 다른 버전의 로직을 가져올 때는 한 번에 한 부품(함수)만 옮기고, 어디서 가져왔는지 주석에 남긴다.
+- 실행은 `bot_python`에서 `python -m <이니셜>ver.my_car` (통합본은 `python my_car.py`). 버전 폴더 안에서 직접 실행하면 `DrivingInterface`를 못 찾는다.
+- 변경 후 반드시 아래 두 검사를 저장소 루트에서 수정한 파일 경로로 돌리고 결과를 보고에 붙인다.
   ```
-  python verify/check_submission.py bot_python/my_car.py
-  python verify/smoke_test.py bot_python/my_car.py
+  python verify/check_submission.py bot_python/<수정한 파일>
+  python verify/smoke_test.py bot_python/<수정한 파일>
   ```
 - 시뮬레이터는 Windows GUI라 에이전트가 직접 돌릴 수 없다. 사람이 돌린 로그와 `records/주행기록.md`를 보고 판단한다.
 - 근거가 필요하면 `docs/text/`의 문서를 인용한다. 문서에 없는 동작은 추측이라고 밝힌다.
 
 ## 보고 형식
-1. 무엇을 왜 바꿨는지 (3줄 이내)
+1. 수정한 파일 경로, 무엇을 왜 바꿨는지 (3줄 이내)
 2. 바뀐 상수와 값
 3. check_submission / smoke_test 결과
 4. 사람이 시뮬레이터에서 확인해야 할 구간과 기대 동작
