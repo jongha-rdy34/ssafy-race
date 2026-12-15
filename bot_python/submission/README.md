@@ -25,7 +25,7 @@
 4. 제출본은 `self.is_debug = False`, `self.enable_api_control = True`.
 
 경쟁 규칙
-5. **자기 폴더의 두 파일(`my_car.py`, `기록.md`)만 수정**한다. 상대 폴더는 열어 보지도 않는다.
+5. **자기 폴더의 두 파일(`my_car.py`, `기록.md`)만 수정**한다. 상대 폴더는 열어서 코드를 참고해도 되나, **수정하지 않는다**.
 6. `README.md`, `AGENTS.md`, `tools/`, `verify/`, `records/`, `DrivingInterface/`, 다른 팀원 버전 폴더는 수정하지 않는다(읽기는 가능).
 7. 측정 도구(`tools/sim/race_run.py`)가 주는 진행률·충돌 정보는 **분석용**이다. 그 값(장애물 위치, 코스 좌표, 충돌 지점의 진행률 등)을
    봇 코드에 하드코딩하면 규칙 2 위반이다. 봇은 실행 중 받은 `sensing_info`만으로 판단해야 한다.
