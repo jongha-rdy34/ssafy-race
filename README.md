@@ -19,9 +19,14 @@ ssafy-race/
 │  ├─ KJHver/my_car.py    팀원별 개인 버전 (탐색 단계). 자기 폴더만 수정
 │  ├─ LJAver/my_car.py
 │  ├─ SJMver/my_car.py
-│  ├─ my_car.py           ★ 통합본 = 서버 제출본 (통합 단계부터 사용)
+│  ├─ my_car.py           통합본 (기존 계획. 지금은 아래 submission/ 사용)
+│  ├─ submission/         ★ 제출본 경쟁 (Claude vs Codex). 규칙·프롬프트는 submission/README.md
+│  │  ├─ claude/my_car.py 바로 업로드 가능한 제출 파일 + 기록.md
+│  │  └─ codex/my_car.py
 │  └─ DrivingInterface/   공식 인터페이스(drive_controller.py, airsim). 모든 버전이 공유. 수정 금지
 │
+├─ tools/sim/             시뮬레이터 자동 주행·측정 (Windows, Python 3.7): race_run.py, set_map.py, logwrap.py
+├─ runs/                  race_run.py 결과 (git 제외)
 ├─ verify/                시뮬레이터 없이 도는 검사 (어느 OS든 Python 3.7+)
 │  ├─ check_submission.py 대회 규칙 위반 정적 검사
 │  └─ smoke_test.py       경계 상황 3,000개 입력으로 크래시·출력 범위·속도 검사

@@ -6,3 +6,7 @@ __pycache__/
 # C++ 빌드 산출물 (템플릿에 포함된 DrivingInterface.dll 은 제외하지 않음)
 templates/Template_Cpp/Bot_Cpp/x64/
 templates/Template_Cpp/Bot_Cpp/.vs/
+
+# 시뮬레이터 측정 결과·잠금 (tools/sim)
+runs/
+tools/sim/.sim.lock
