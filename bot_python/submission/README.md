@@ -25,7 +25,7 @@
 4. 제출본은 `self.is_debug = False`, `self.enable_api_control = True`.
 
 경쟁 규칙
-5. **자기 폴더의 두 파일(`my_car.py`, `기록.md`)만 수정**한다. 상대 폴더는 열어 보지도 않는다.
+5. **자기 폴더의 두 파일(`my_car.py`, `기록.md`)만 수정**한다. 상대 폴더는 열어서 코드를 참고해도 되나, **수정하지 않는다**.
 6. `README.md`, `AGENTS.md`, `tools/`, `verify/`, `records/`, `DrivingInterface/`, 다른 팀원 버전 폴더는 수정하지 않는다(읽기는 가능).
 7. 측정 도구(`tools/sim/race_run.py`)가 주는 진행률·충돌 정보는 **분석용**이다. 그 값(장애물 위치, 코스 좌표, 충돌 지점의 진행률 등)을
    봇 코드에 하드코딩하면 규칙 2 위반이다. 봇은 실행 중 받은 `sensing_info`만으로 판단해야 한다.
@@ -90,7 +90,7 @@
 1. 먼저 README.md, AGENTS.md, bot_python/submission/README.md를 끝까지 읽어라. 규칙을 어기면 팀이 실격된다.
 2. git switch -c codex/submit (이미 있으면 git switch codex/submit)
 3. 네가 수정할 파일은 bot_python/submission/codex/my_car.py 와 bot_python/submission/codex/기록.md 두 개뿐이다.
-   bot_python/submission/claude/ 폴더는 열어 보지 마라.
+   bot_python/submission/claude/ 폴더는 열어서 코드를 참고해도 되나, **수정하지 않는다**.
 4. 목표: Map 61(이 PC에서는 Map 71로 측정) 1랩을 3회 연속 완주하면서 '3회 중 최악 랩타임'을 줄인다.
    현재 시작점은 약 243~251초다.
 5. 기획서의 작업 루프대로 한 번에 한 가지씩 고치고, 매번 정적 검사 2종과 tools/sim/race_run.py 주행으로 확인하라.
@@ -107,7 +107,7 @@
 1. 먼저 README.md, AGENTS.md, bot_python/submission/README.md를 끝까지 읽어라. 규칙을 어기면 팀이 실격된다.
 2. git switch -c claude/submit (이미 있으면 git switch claude/submit)
 3. 네가 수정할 파일은 bot_python/submission/claude/my_car.py 와 bot_python/submission/claude/기록.md 두 개뿐이다.
-   bot_python/submission/codex/ 폴더는 열어 보지 마라.
+   bot_python/submission/codex/ 폴더는 열어서 코드를 참고해도 되나, **수정하지 않는다**.
 4. 목표: Map 61(이 PC에서는 Map 71로 측정) 1랩을 3회 연속 완주하면서 '3회 중 최악 랩타임'을 줄인다.
    현재 시작점은 약 243~251초다.
 5. 기획서의 작업 루프대로 한 번에 한 가지씩 고치고, 매번 정적 검사 2종과 tools/sim/race_run.py 주행으로 확인하라.
