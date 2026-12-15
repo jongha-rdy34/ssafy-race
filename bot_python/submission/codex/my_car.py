@@ -1,0 +1,478 @@
+# 제출본 (codex) - 시작점: bot_python/KJHver/my_car_KJHver.py (커밋 d182f21)
+from DrivingInterface.drive_controller import DrivingController
+import math
+
+
+class DrivingClient(DrivingController):
+    def __init__(self):
+        # =========================================================== #
+        #  Area for member variables =============================== #
+        # =========================================================== #
+        # Editing area starts from here
+        #
+
+        self.is_debug = False
+
+        # api or keyboard
+        self.enable_api_control = True # True(Controlled by code) /False(Controlled by keyboard)
+        super().set_enable_api_control(self.enable_api_control)
+
+        # ---------------- 튜닝 상수 (KJH ver) ---------------- #
+        # 속도
+        self.MAX_SPEED = 150.0          # 직선 최고 목표 속도 (km/h)
+        self.MIN_CORNER_SPEED = 45.0    # 아무리 급한 코너라도 이 이하로는 목표를 잡지 않음
+        self.CORNER_GRIP = 11.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
+        self.BRAKE_DECEL = 7.0          # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크
+        self.SPEED_DEADBAND = 4.0       # 목표 속도와 이 정도 차이 안에서는 반 스로틀 유지
+        self.BRAKE_GAIN = 1.0 / 25.0    # (현재속도-목표속도) 1km/h당 brake 증가량
+
+        # 조향
+        self.LATERAL_GAIN_DEG = 1.0     # 목표 차선까지 횡오차를 각도로 바꿀 때 배율
+        self.MAX_LATERAL_DEG = 25.0     # 횡오차 보정 각도 상한
+        self.AVOID_MAX_LATERAL_DEG = 40.0   # 장애물 회피 중 횡오차 보정 각도 상한
+        self.AVOID_LOOKAHEAD_RATIO = 0.5    # 회피 중 lookahead = 장애물 거리 x 이 값
+        self.AVOID_LOOKAHEAD_MIN = 6.0
+        self.AVOID_LATERAL_DROP = 0.4       # 60km/h 초과 1km/h당 회피 상한을 줄이는 각도 (110km/h면 20도)
+        self.TIGHT_GAP = 1.0                # 필요 간격보다 이만큼 이상 여유가 있으면 추가 비용 없음 (m)
+        self.TIGHT_GAP_COST = 4.0
+        self.STEER_DIV_BASE = 20.0      # steer 나눗수 = BASE + 속도 x PER_KMH (60km/h에서 35, 150km/h에서 57.5)
+        self.STEER_DIV_PER_KMH = 0.25
+        self.STEER_DIV_MIN = 30.0
+        self.STEER_DIV_MAX = 75.0
+        self.STEER_HIGH_SPEED = 100.0   # 이 속도부터 나눗수를 더 키움 (100km/h:45 -> 150km/h:70)
+        self.STEER_DIV_HIGH_SLOPE = 0.25
+        self.YAW_DAMP = 2.0             # 진행 각도 변화량(도/틱) x 이 값만큼 반대로 보정 (도)
+
+        # 주행 라인
+        self.EDGE_MARGIN = 4.0          # 도로 가장자리(페널티 경계)에서 이만큼 안쪽까지만 사용 (m). 2.5는 가드레일 접촉
+        self.CORNER_LINE_GAIN = 0.06    # 코너 각도 1도당 안쪽으로 붙는 거리 (m)
+        self.CORNER_LINE_MAX = 4.0      # 코너 안쪽으로 붙는 최대 거리 (m)
+
+        # 장애물 회피
+        self.OBS_HALF_WIDTH = 1.0       # 장애물 절반 폭 (m), 문서 기준 폭 2m
+        self.CAR_HALF_WIDTH = 1.25      # 차 절반 폭 (m), half_road_limit 정의 기준
+        self.OBS_MARGIN = 1.2           # 추가 여유 간격 (m)
+        self.LANE_MOVE_COST = 1.0       # 현재 위치에서 멀어지는 만큼의 비용
+        self.LANE_BASE_COST = 0.5       # 기본 주행 라인에서 멀어지는 만큼의 비용
+        self.CROSS_DIST = 40.0          # 이 거리 안의 장애물 앞은 가로지르지 않으려 함 (m)
+        self.CROSS_COST = 20.0
+        self.PATH_SLOW_DIST = 50.0      # 현재 진로에 장애물이 이 거리 안에 있으면 감속 (m)
+        self.PATH_SLOW_BASE = 25.0      # 그때 목표 속도 = BASE + 거리 x PER_M (km/h)
+        self.PATH_SLOW_PER_M = 1.5
+        self.CORNER_OBS_DIST = 60.0     # 이 거리 안 장애물까지 도로가 크게 꺾이면 감속 (m)
+        self.CORNER_OBS_TURN = 30.0     # '크게 꺾임' 기준 (도)
+        self.CORNER_OBS_SPEED = 55.0    # 그때 목표 속도 상한 (km/h)
+        self.BIG_SHIFT = 4.0            # 목표 차선까지 이 이상 비켜야 하면 감속 (m)
+        self.BIG_SHIFT_SPEED = 85.0
+        self.OBS_RANGE_MIN = 30.0       # 장애물을 보기 시작하는 최소 거리 (m)
+        self.OBS_RANGE_MAX = 80.0       # 장애물을 보는 최대 거리 (m)
+        self.OBS_RANGE_SEC = 2.2        # 속도(m/s) x 이 시간만큼 앞까지 장애물을 본다
+        self.LANE_STEP = 0.5            # 후보 차선 간격 (m)
+        self.LANE_HOLD_COST = 0.5       # 직전 목표 차선을 유지하려는 가중치 (흔들림 방지)
+        self.OBS_SPEED_CAP = 90.0       # 피할 공간이 없을 때 목표 속도 상한 (km/h)
+
+        # 상대 차량 (배틀 대비, 타임어택에는 영향 없음)
+        self.OPP_RANGE = 40.0           # 이 거리 안의 앞차만 장애물로 취급 (m)
+        self.OPP_HALF_WIDTH = 1.25
+
+        # 사고 복구
+        self.STUCK_SPEED = 3.0          # 이 속도 이하이면 멈춘 것으로 봄 (km/h)
+        self.STUCK_TICKS = 15           # 멈춘 상태가 이만큼(0.1초 단위) 이어지면 후진 시작
+        self.REVERSE_TICKS = 15         # 후진 유지 시간 (0.1초 단위)
+        self.REVERSE_THROTTLE = -0.7
+        self.WRONG_WAY_TICKS = 5        # moving_forward=False가 이만큼 이어지면 역주행으로 판단
+        self.UTURN_SPEED = 25.0         # 역주행 복귀 중 속도 상한 (km/h)
+        self.UTURN_THROTTLE = 0.5
+        self.HEADING_MIN_SPEED = 8.0    # 이 속도 이상일 때만 차 방향 추정 갱신
+
+        # ---------------- 상태 변수 ---------------- #
+        self.has_started = False        # 한 번이라도 출발했는지 (출발 전 오작동 방지)
+        self.stuck_count = 0
+        self.reverse_count = 0
+        self.reverse_steer = 0.0
+        self.prev_target = 0.0
+        self.commit_m = None            # 통과 방향을 정한 장애물의 to_middle
+        self.commit_side = 0            # +1 오른쪽으로 통과, -1 왼쪽으로 통과
+        self.last_steer = 0.0
+        self.prev_moving_angle = None
+        self.heading_est = 0.0          # 마지막으로 달리던 때의 도로 대비 차 방향 (도)
+        self.wrong_way_count = 0
+        self.tick = 0
+
+        #
+        # Editing area ends
+        # ==========================================================#
+        super().__init__()
+
+    def control_driving(self, car_controls, sensing_info):
+
+        # =========================================================== #
+        # Area for writing code about driving rule ================= #
+        # =========================================================== #
+        # Editing area starts from here
+        #
+
+        self.tick += 1
+
+        speed = _num(getattr(sensing_info, "speed", 0.0))
+        to_middle = _num(getattr(sensing_info, "to_middle", 0.0))
+        moving_angle = _num(getattr(sensing_info, "moving_angle", 0.0))
+        collided = bool(getattr(sensing_info, "collided", False))
+        angles = [_num(a) for a in (getattr(sensing_info, "track_forward_angles", None) or [])]
+        obstacles = getattr(sensing_info, "track_forward_obstacles", None) or []
+        opponents = getattr(sensing_info, "opponent_cars_info", None) or []
+
+        half_limit = _num(getattr(self, "half_road_limit", 12.25), 12.25)
+        if half_limit <= 3.0:
+            half_limit = 12.25
+        lane_limit = max(0.5, half_limit - self.EDGE_MARGIN)
+
+        if speed > 10.0:
+            self.has_started = True
+
+        # 1) 목표 차선: 코너 라인 + 장애물/앞차 회피
+        base_line = self.corner_line(angles, lane_limit)
+        blockers = self.collect_blockers(obstacles, opponents, speed)
+        target, blocked = self.choose_lane(blockers, to_middle, base_line, lane_limit)
+        self.prev_target = target
+
+        # 2) 조향
+        avoid_dist = None
+        for d, m, hw in blockers:
+            if d > 0.0 and abs(target - to_middle) > 0.5 and (avoid_dist is None or d < avoid_dist):
+                avoid_dist = d
+        steering = self.compute_steering(speed, to_middle, moving_angle, angles, target, avoid_dist)
+
+        # 3) 속도
+        target_speed = self.compute_target_speed(speed, angles)
+        if blocked:
+            target_speed = min(target_speed, self.OBS_SPEED_CAP)
+        target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle))
+        target_speed = min(target_speed, self.avoid_speed_cap(blockers, angles, to_middle, target))
+        throttle, brake = self.speed_control(speed, target_speed)
+
+        # 4) 역주행 처리: 뒤로 돈 채 전진 중이면 크게 돌아 정방향으로
+        #    (9차 주행: 복구 후 역주행으로 벽까지 가서 20초 손실)
+        moving_forward = bool(getattr(sensing_info, "moving_forward", True))
+        self.update_heading(speed, moving_angle, moving_forward)
+        if not moving_forward and speed > self.STUCK_SPEED and self.reverse_count == 0:
+            self.wrong_way_count += 1
+        else:
+            self.wrong_way_count = 0
+        if self.wrong_way_count >= self.WRONG_WAY_TICKS:
+            # 역주행 중 moving_angle 부호는 실제 방향과 반대 -> 같은 부호로 꺾으면 정방향 쪽으로 돈다
+            steering = 1.0 if moving_angle >= 0 else -1.0
+            throttle = self.UTURN_THROTTLE if speed < self.UTURN_SPEED else 0.0
+            brake = 0.0 if speed < self.UTURN_SPEED else 0.4
+
+        # 5) 멈춤/충돌 복구 (후진)
+        steering, throttle, brake = self.recovery(speed, collided, steering, throttle, brake,
+                                                  to_middle, moving_angle)
+
+        self.last_steer = steering
+
+        car_controls.steering = _clamp(steering, -1.0, 1.0)
+        car_controls.throttle = _clamp(throttle, -1.0, 1.0)
+        car_controls.brake = _clamp(brake, 0.0, 1.0)
+
+        if self.is_debug and self.tick % 10 == 0:
+            print("[KJH] spd {:.1f}/{:.1f} mid {:.2f}->{:.2f} ang {:.1f} | st {:.2f} th {:.2f} br {:.2f} obs {} rev {}"
+                  .format(speed, target_speed, to_middle, target, moving_angle,
+                          car_controls.steering, car_controls.throttle, car_controls.brake,
+                          len(blockers), self.reverse_count))
+
+        #
+        # Editing area ends
+        # ==========================================================#
+        return car_controls
+
+    # ------------------------------------------------------------------ #
+    # custom 함수 (KJH ver)
+    # ------------------------------------------------------------------ #
+    def corner_line(self, angles, lane_limit):
+        """다가오는 코너 안쪽으로 살짝 붙는 기본 주행 라인 (to_middle 기준 m)."""
+        if len(angles) < 4:
+            return 0.0
+        near = angles[3] if len(angles) > 3 else angles[-1]   # 약 40m 앞
+        offset = near * self.CORNER_LINE_GAIN                 # + 오른쪽 코너 -> 오른쪽(+)이 안쪽
+        limit = min(self.CORNER_LINE_MAX, lane_limit)
+        return _clamp(offset, -limit, limit)
+
+    def collect_blockers(self, obstacles, opponents, speed):
+        """회피해야 할 물체 목록 [(dist, to_middle, half_width)]."""
+        speed_mps = max(0.0, speed) / 3.6
+        obs_range = _clamp(speed_mps * self.OBS_RANGE_SEC, self.OBS_RANGE_MIN, self.OBS_RANGE_MAX)
+        blockers = []
+        for obs in obstacles:
+            try:
+                d = float(obs["dist"])
+                m = float(obs["to_middle"])
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if -3.0 < d <= obs_range and _finite(d) and _finite(m):
+                blockers.append((d, m, self.OBS_HALF_WIDTH))
+        for car in opponents:
+            try:
+                d = float(car["dist"])
+                m = float(car["to_middle"])
+                s = float(car.get("speed", 0.0))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            # 앞에 있고 나보다 느린 차만 장애물로 본다 (OT 상위팀 전략)
+            if 0.0 < d <= self.OPP_RANGE and s < speed and _finite(d) and _finite(m):
+                blockers.append((d, m, self.OPP_HALF_WIDTH))
+        return blockers
+
+    def choose_lane(self, blockers, to_middle, base_line, lane_limit):
+        """장애물을 피하는 후보 차선 중 비용이 가장 낮은 곳. 반환: (목표 to_middle, 피할 곳이 없었는지)."""
+        if not blockers:
+            self.commit_m = None
+            self.commit_side = 0
+            return base_line, False
+
+        clearance_extra = self.CAR_HALF_WIDTH + self.OBS_MARGIN
+
+        # 가장 가까운 장애물에 대해 한 번 정한 통과 방향을 유지 (8차 주행: 10~17m 앞에서 방향이 뒤집혀 충돌)
+        nearest = None
+        for d, m, hw in blockers:
+            if 0.0 < d < self.CROSS_DIST and (nearest is None or d < nearest[0]):
+                nearest = (d, m, hw)
+        committed_side = 0
+        if nearest is not None and self.commit_m is not None and abs(self.commit_m - nearest[1]) < 0.6:
+            committed_side = self.commit_side
+
+        best = None
+        best_cost = None
+        n = int(2 * lane_limit / self.LANE_STEP) + 1
+        for k in range(n):
+            lane = -lane_limit + k * self.LANE_STEP
+            # 지금 위치에서 덜 움직이는 차선을 우선 (2차 주행: 장애물 왼쪽에 있으면서 오른쪽으로 건너가다 충돌)
+            cost = (self.LANE_MOVE_COST * abs(lane - to_middle)
+                    + self.LANE_BASE_COST * abs(lane - base_line)
+                    + self.LANE_HOLD_COST * abs(lane - self.prev_target))
+            hit = False
+            for d, m, hw in blockers:
+                if abs(lane - m) < hw + clearance_extra:
+                    hit = True
+                    break
+            if hit:
+                continue
+            # 가까운 장애물 앞을 가로질러야 하는 차선은 큰 비용 (회피 방향을 막판에 뒤집지 않도록)
+            # 장애물 중심이 현재 위치와 후보 차선 사이에 있을 때만 '가로지르기'로 본다
+            # (5차 주행: 장애물에 걸친 상태면 양쪽 다 가로지르기로 판정돼 막판에 방향이 뒤집힘)
+            for d, m, hw in blockers:
+                if d < self.CROSS_DIST:
+                    lo, hi = min(to_middle, lane), max(to_middle, lane)
+                    if lo < m < hi:
+                        cost += self.CROSS_COST
+                # 겨우 통과하는 틈보다 여유 있는 차선을 선호
+                gap = abs(lane - m) - (hw + clearance_extra)
+                if d < self.CROSS_DIST and gap < self.TIGHT_GAP:
+                    cost += self.TIGHT_GAP_COST * (self.TIGHT_GAP - gap)
+            if committed_side != 0 and (lane - nearest[1]) * committed_side < 0:
+                cost += self.CROSS_COST
+            if best_cost is None or cost < best_cost:
+                best_cost = cost
+                best = lane
+
+        if nearest is not None and best is not None:
+            self.commit_m = nearest[1]
+            self.commit_side = 1 if best > nearest[1] else -1
+        else:
+            self.commit_m = None
+            self.commit_side = 0
+
+        if best is None:
+            # 피할 공간 없음: 가장 가까운 장애물에서 가장 먼 쪽으로
+            d, m, hw = min(blockers, key=lambda b: b[0])
+            best = -lane_limit if m > 0 else lane_limit
+            return best, True
+        return best, False
+
+    def path_speed_cap(self, blockers, to_middle):
+        """지금 진로(현재 to_middle)에 걸친 장애물이 가까우면 거리에 비례해 속도 상한."""
+        cap = self.MAX_SPEED
+        clearance_extra = self.CAR_HALF_WIDTH + self.OBS_MARGIN
+        for d, m, hw in blockers:
+            if 0.0 < d < self.PATH_SLOW_DIST and abs(to_middle - m) < hw + clearance_extra:
+                cap = min(cap, self.PATH_SLOW_BASE + d * self.PATH_SLOW_PER_M)
+        return cap
+
+    def avoid_speed_cap(self, blockers, angles, to_middle, target):
+        """회피가 어려운 상황에서 미리 감속.
+        - 장애물 바로 앞에 큰 코너가 있으면 (9차: 코너 출구 장애물에 반복 충돌)
+        - 옆으로 크게 비켜야 하면 (9차: 90km/h 이상에서 크게 비키다 가장자리 이탈)"""
+        cap = self.MAX_SPEED
+        near = [b for b in blockers if 0.0 < b[0] < self.CORNER_OBS_DIST]
+        if not near:
+            return cap
+        d_near = min(b[0] for b in near)
+        upto = min(len(angles) - 1, int(d_near / 10.0) + 1)
+        if upto >= 1:
+            turn = max(abs(_angle_diff(angles[i], angles[0])) for i in range(upto + 1))
+            if turn > self.CORNER_OBS_TURN:
+                cap = min(cap, self.CORNER_OBS_SPEED)
+        if abs(target - to_middle) > self.BIG_SHIFT:
+            cap = min(cap, self.BIG_SHIFT_SPEED)
+        return cap
+
+    def compute_steering(self, speed, to_middle, moving_angle, angles, target, avoid_dist):
+        """전방 도로 각도 + 목표 차선 횡오차를 합친 조향값."""
+        idx = int(speed / 45.0)
+        if angles:
+            idx = min(idx, len(angles) - 1)
+            ref_angle = angles[idx] if idx > 0 else 0.0
+        else:
+            ref_angle = 0.0
+
+        speed_mps = max(0.0, speed) / 3.6
+        lookahead = max(8.0, speed_mps * 1.4)
+        max_lateral = self.MAX_LATERAL_DEG
+        if avoid_dist is not None:
+            # 장애물이 가까울수록 짧게 보고 세게 옆으로 (5차 주행: 회피 중 곡률 항에 밀려 충분히 못 비킴)
+            lookahead = _clamp(avoid_dist * self.AVOID_LOOKAHEAD_RATIO, self.AVOID_LOOKAHEAD_MIN, lookahead)
+            # 고속에서는 상한을 낮춤 (8차 주행: 100km/h에서 40도로 꺾어 반대편 가장자리까지 넘어감)
+            max_lateral = _clamp(self.AVOID_MAX_LATERAL_DEG - (speed - 60.0) * self.AVOID_LATERAL_DROP,
+                                 self.MAX_LATERAL_DEG * 0.8, self.AVOID_MAX_LATERAL_DEG)
+        lateral_err = target - to_middle                       # + 이면 오른쪽으로 가야 함
+        lateral_deg = math.degrees(math.atan2(lateral_err, lookahead)) * self.LATERAL_GAIN_DEG
+        lateral_deg = _clamp(lateral_deg, -max_lateral, max_lateral)
+
+        # 각도 오차(도)를 steering으로 바꾸는 나눗수. 작을수록 세게 꺾는다.
+        # (1차 주행 로그: 템플릿 값(60km/h에서 90)은 코너 출구에서 30도 넘게 덜 돌아 장애물에 충돌)
+        steer_factor = self.STEER_DIV_BASE + speed * self.STEER_DIV_PER_KMH
+        if speed > self.STEER_HIGH_SPEED:
+            # 고속에서는 차 반응이 늦어 같은 세기로 꺾으면 좌우로 진동 (4차 주행 150km/h에서 +-8m)
+            steer_factor += (speed - self.STEER_HIGH_SPEED) * self.STEER_DIV_HIGH_SLOPE
+        steer_factor = _clamp(steer_factor, self.STEER_DIV_MIN, self.STEER_DIV_MAX)
+
+        # 감쇠: 진행 각도가 빠르게 변하는 중이면 미리 반대로 덜 꺾는다
+        damp_deg = 0.0
+        if speed > 20.0 and self.prev_moving_angle is not None:
+            rate = _clamp(moving_angle - self.prev_moving_angle, -15.0, 15.0)
+            damp_deg = self.YAW_DAMP * rate
+        self.prev_moving_angle = moving_angle
+
+        return (ref_angle + lateral_deg - moving_angle - damp_deg) / (steer_factor + 0.001)
+
+    def compute_target_speed(self, speed, angles):
+        """전방 코너 곡률과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
+        if len(angles) < 2:
+            return self.MAX_SPEED
+        target_mps = self.MAX_SPEED / 3.6
+        n = len(angles)
+        for i in range(n - 1):
+            j = min(i + 3, n - 1)
+            span = j - i
+            if span <= 0:
+                continue
+            turn = abs(_angle_diff(angles[j], angles[i])) / span   # 10m당 꺾이는 각도
+            if turn < 1.0:
+                continue
+            radius = 10.0 / math.radians(turn)
+            corner_mps = math.sqrt(self.CORNER_GRIP * radius)
+            corner_mps = max(corner_mps, self.MIN_CORNER_SPEED / 3.6)
+            dist = 10.0 * (i + 1)
+            allowed = math.sqrt(corner_mps * corner_mps + 2.0 * self.BRAKE_DECEL * dist)
+            if allowed < target_mps:
+                target_mps = allowed
+        return _clamp(target_mps * 3.6, self.MIN_CORNER_SPEED, self.MAX_SPEED)
+
+    def speed_control(self, speed, target_speed):
+        diff = target_speed - speed
+        if diff > self.SPEED_DEADBAND:
+            return 1.0, 0.0
+        if diff >= -self.SPEED_DEADBAND:
+            return 0.6, 0.0
+        brake = _clamp((-diff) * self.BRAKE_GAIN, 0.1, 1.0)
+        return 0.0, brake
+
+    def update_heading(self, speed, moving_angle, moving_forward):
+        """달리는 중일 때만 도로 대비 차 방향(도)을 갱신. 역주행이면 180도 쪽으로 환산."""
+        if speed > self.HEADING_MIN_SPEED:
+            if moving_forward:
+                self.heading_est = moving_angle
+            else:
+                self.heading_est = -(180.0 - abs(moving_angle)) if moving_angle >= 0 else (180.0 - abs(moving_angle))
+
+    def recovery(self, speed, collided, steering, throttle, brake, to_middle, moving_angle):
+        """벽·장애물에 막혀 멈추면 잠시 후진했다가 다시 출발."""
+        if self.reverse_count > 0:
+            self.reverse_count -= 1
+            if self.reverse_count == 0:
+                self.stuck_count = 0
+            return self.reverse_steer, self.REVERSE_THROTTLE, 0.0
+
+        if not self.has_started:
+            return steering, throttle, brake
+
+        if abs(speed) < self.STUCK_SPEED and throttle > 0:
+            self.stuck_count += 1
+        elif collided and abs(speed) < self.STUCK_SPEED * 3:
+            self.stuck_count += 3
+        else:
+            self.stuck_count = 0
+
+        if self.stuck_count >= self.STUCK_TICKS:
+            self.reverse_count = self.REVERSE_TICKS
+            # 후진 중 steering +1 이면 차 머리가 왼쪽으로 돈다.
+            # 멈춘 순간의 moving_angle은 믿을 수 없어서, 마지막으로 달리던 때의 방향(heading_est)을 쓴다.
+            if abs(self.heading_est) > 10.0:
+                self.reverse_steer = 1.0 if self.heading_est > 0 else -1.0
+            else:
+                self.reverse_steer = 0.6 if to_middle > 0 else -0.6
+            self.stuck_count = 0
+            return self.reverse_steer, self.REVERSE_THROTTLE, 0.0
+
+        return steering, throttle, brake
+
+    # ============================
+    # If you have NOT changed the <settings.json> file
+    # ===> player_name = ""
+    #
+    # If you changed the <settings.json> file
+    # ===> player_name = "My car name" (specified in the json file)  ex) Car1
+    # ============================
+    def set_player_name(self):
+        player_name = ""
+        return player_name
+
+
+def _num(value, default=0.0):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if v != v or v in (float("inf"), float("-inf")):
+        return default
+    return v
+
+
+def _finite(v):
+    return v == v and v not in (float("inf"), float("-inf"))
+
+
+def _clamp(v, lo, hi):
+    if v != v:
+        return 0.0
+    return lo if v < lo else hi if v > hi else v
+
+
+def _angle_diff(a, b):
+    d = a - b
+    while d > 180.0:
+        d -= 360.0
+    while d < -180.0:
+        d += 360.0
+    return d
+
+
+if __name__ == '__main__':
+    print("[MyCar] Start Bot! (PYTHON)")
+
+    client = DrivingClient()
+    return_code = client.run()
+
+    print("[MyCar] End Bot! (PYTHON)")
+
+    exit(return_code)
