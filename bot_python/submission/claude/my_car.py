@@ -76,7 +76,7 @@ class DrivingClient(DrivingController):
                                         # (claude-10 35.9%: 여유 간격 안으로 0.15m 들어왔다고 39km/h까지 감속)
         self.CORNER_OBS_DIST = 80.0     # 이 거리 안 장애물까지 도로가 크게 꺾이면 감속 (m)
         self.CORNER_OBS_BUFFER = 10.0   # 장애물 이만큼 앞에서 CORNER_OBS_SPEED가 되도록 (m)
-        self.CORNER_OBS_TURN = 30.0     # '크게 꺾임' 기준 (도)
+        self.CORNER_OBS_TURN = 20.0     # '크게 꺾임' 기준 (도) (claude-14 60.5%: 23도 꺾인 코너 안 장애물을 138km/h로 진입)
         self.CORNER_OBS_SPEED = 55.0    # 그때 목표 속도 상한 (km/h)
         self.BIG_SHIFT = 4.0            # 목표 차선까지 이 이상 비켜야 하면 감속 (m)
         self.BIG_SHIFT_SPEED = 85.0
@@ -174,7 +174,7 @@ class DrivingClient(DrivingController):
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
         target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
-        target_speed = min(target_speed, self.avoid_speed_cap(blockers, angles, to_middle, target))
+        target_speed = min(target_speed, self.avoid_speed_cap(blockers, angles, to_middle, target, moving_angle))
         throttle, brake = self.speed_control(speed, target_speed)
 
         # 4) 역주행 처리: 뒤로 돈 채 전진 중이면 크게 돌아 정방향으로
@@ -282,6 +282,10 @@ class DrivingClient(DrivingController):
         if (first_d < self.CROSS_DIST and self.commit_m is not None
                 and abs(self.commit_m - nearest_m) < 0.6):
             committed_side = self.commit_side
+            # 차가 이미 반대편으로 완전히 넘어가 있으면 고정을 푼다 (claude-13 12.7%: 흔들려 오른쪽으로
+            # 넘어간 뒤에도 왼쪽 통과를 고집해 10m 앞 장애물 앞을 가로질러 충돌)
+            if (to_middle - nearest_m) * committed_side < -(self.OBS_HALF_WIDTH + clearance_extra):
+                committed_side = 0
 
         def lane_cost(obs_list):
             """구간에서 차선별 비용과 막힘 여부. 장애물과 겹치면 큰 비용."""
@@ -354,7 +358,7 @@ class DrivingClient(DrivingController):
                     cap = min(cap, self.PATH_SLOW_BASE + d * self.PATH_SLOW_PER_M)
         return cap
 
-    def avoid_speed_cap(self, blockers, angles, to_middle, target):
+    def avoid_speed_cap(self, blockers, angles, to_middle, target, moving_angle):
         """회피가 어려운 상황에서 미리 감속.
         - 장애물 바로 앞에 큰 코너가 있으면 (9차: 코너 출구 장애물에 반복 충돌)
         - 옆으로 크게 비켜야 하면 (9차: 90km/h 이상에서 크게 비키다 가장자리 이탈)"""
