@@ -22,7 +22,7 @@ class DrivingClient(DrivingController):
         # 속도
         self.MAX_SPEED = 150.0          # 직선 최고 목표 속도 (km/h)
         self.MIN_CORNER_SPEED = 45.0    # 아무리 급한 코너라도 이 이하로는 목표를 잡지 않음
-        self.CORNER_GRIP = 11.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
+        self.CORNER_GRIP = 13.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
         self.BRAKE_DECEL = 10.0         # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크 (claude-05 로그: brake 1.0에서 실제 약 13)
         self.SPEED_DEADBAND = 4.0       # 목표 속도와 이 정도 차이 안에서는 반 스로틀 유지
         self.BRAKE_GAIN = 1.0 / 25.0    # (현재속도-목표속도) 1km/h당 brake 증가량
@@ -50,6 +50,8 @@ class DrivingClient(DrivingController):
         self.PP_S0 = 6.0                # 곡률 -> 조향 배율 = S0 + SV x 속도(km/h)
         self.PP_SV = 0.1                # (직선에서 예전 조향과 같은 세기. 속도^2 회귀값은 고속에서 2배 세서 claude-03에서 +-7m 진동)
         self.PP_DAMP = 0.035            # 진행 각도 변화 1도/틱당 줄이는 조향
+        self.LAT_SPEED_MAX = 6.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(6/속도)
+                                        # (claude-09 9.8%: 148km/h에서 17도로 비키다 좌우로 흔들려 충돌)
 
         # 주행 라인
         self.EDGE_MARGIN = 4.0          # 도로 가장자리(페널티 경계)에서 이만큼 안쪽까지만 사용 (m). 2.5는 가드레일 접촉
@@ -64,12 +66,16 @@ class DrivingClient(DrivingController):
         self.LANE_BASE_COST = 0.5       # 기본 주행 라인에서 멀어지는 만큼의 비용
         self.CROSS_DIST = 40.0          # 이 거리 안의 장애물 앞은 가로지르지 않으려 함 (m)
         self.CROSS_COST = 20.0
+        self.COMMIT_COST = 60.0         # 정한 통과 방향을 뒤집는 비용 (claude-08 12.7%: 16m 앞에서 뒤집어 충돌)
         self.PATH_SLOW_DIST = 50.0      # 현재 진로에 장애물이 이 거리 안에 있으면 감속 (m)
         self.PATH_SLOW_BASE = 25.0      # 그때 목표 속도 = BASE + 거리 x PER_M (km/h)
         self.PATH_SLOW_PER_M = 1.5
         self.PATH_AVOID_DEG = 20.0      # 비킬 수 있는지 계산할 때 가정하는 회피 각도 (도)
         self.PATH_REACT_SEC = 0.5       # 반응 시간 (초)
-        self.CORNER_OBS_DIST = 60.0     # 이 거리 안 장애물까지 도로가 크게 꺾이면 감속 (m)
+        self.PATH_BRAKE_MARGIN = 0.4    # 감속 판단용 여유 간격 (m). 차선 계획(OBS_MARGIN 1.2)보다 작게
+                                        # (claude-10 35.9%: 여유 간격 안으로 0.15m 들어왔다고 39km/h까지 감속)
+        self.CORNER_OBS_DIST = 80.0     # 이 거리 안 장애물까지 도로가 크게 꺾이면 감속 (m)
+        self.CORNER_OBS_BUFFER = 10.0   # 장애물 이만큼 앞에서 CORNER_OBS_SPEED가 되도록 (m)
         self.CORNER_OBS_TURN = 30.0     # '크게 꺾임' 기준 (도)
         self.CORNER_OBS_SPEED = 55.0    # 그때 목표 속도 상한 (km/h)
         self.BIG_SHIFT = 4.0            # 목표 차선까지 이 이상 비켜야 하면 감속 (m)
@@ -115,6 +121,7 @@ class DrivingClient(DrivingController):
         self.heading_est = 0.0          # 마지막으로 달리던 때의 도로 대비 차 방향 (도)
         self.wrong_way_count = 0
         self.tick = 0
+        self.cur_speed = 0.0
 
         #
         # Editing area ends
@@ -146,6 +153,8 @@ class DrivingClient(DrivingController):
 
         if speed > 10.0:
             self.has_started = True
+
+        self.cur_speed = speed
 
         # 1) 목표 차선: 코너 라인 + 장애물/앞차 회피
         base_line = self.corner_line(angles, lane_limit)
@@ -263,7 +272,7 @@ class DrivingClient(DrivingController):
 
         n = int(2 * lane_limit / self.LANE_STEP) + 1
         lanes = -lane_limit + self.LANE_STEP * np.arange(n)
-        slope = math.tan(math.radians(self.PLAN_SHIFT_DEG))
+        slope = math.tan(math.radians(min(self.PLAN_SHIFT_DEG, self.max_shift_deg(self.cur_speed))))
         shift = np.abs(lanes[None, :] - lanes[:, None])      # [이전 차선, 다음 차선]
 
         # 가장 가까운 장애물에 대해 한 번 정한 통과 방향을 유지 (8차 주행: 막판에 방향이 뒤집혀 충돌)
@@ -297,7 +306,7 @@ class DrivingClient(DrivingController):
         costs = (costs + shift_cost(np.abs(lanes - to_middle), d_eff)
                  + self.LANE_HOLD_COST * np.abs(lanes - self.prev_target))
         if committed_side != 0:
-            costs = costs + np.where((lanes - nearest_m) * committed_side < 0, self.CROSS_COST, 0.0)
+            costs = costs + np.where((lanes - nearest_m) * committed_side < 0, self.COMMIT_COST, 0.0)
         back = []
         prev_d = first_d
         for d, obs_list in stations[1:]:
@@ -324,14 +333,19 @@ class DrivingClient(DrivingController):
             self.commit_side = 0
         return best, blocked
 
+    def max_shift_deg(self, speed):
+        """옆으로 옮길 때 도로 대비 진행 각도 상한 (도). 횡속도가 LAT_SPEED_MAX를 넘지 않게."""
+        v = max(1.0, speed / 3.6)
+        return math.degrees(math.asin(min(1.0, self.LAT_SPEED_MAX / v)))
+
     def path_speed_cap(self, blockers, to_middle, speed):
         """지금 진로(현재 to_middle)에 걸친 장애물이 가까우면 거리에 비례해 속도 상한.
         남은 거리 안에 옆으로 비킬 수 있으면 감속하지 않는다
         (시작점 로그: 이 상한이 브레이크 틱의 절반을 차지. 이미 비키는 중인데도 감속)."""
         cap = self.MAX_SPEED
-        clearance_extra = self.CAR_HALF_WIDTH + self.OBS_MARGIN
+        clearance_extra = self.CAR_HALF_WIDTH + self.PATH_BRAKE_MARGIN
         speed_mps = max(0.0, speed) / 3.6
-        sin_avoid = math.sin(math.radians(self.PATH_AVOID_DEG))
+        sin_avoid = math.sin(math.radians(min(self.PATH_AVOID_DEG, self.max_shift_deg(speed))))
         for d, m, hw in blockers:
             overlap = hw + clearance_extra - abs(to_middle - m)   # 더 비켜야 하는 거리 (m)
             if 0.0 < d < self.PATH_SLOW_DIST and overlap > 0.0:
@@ -348,12 +362,18 @@ class DrivingClient(DrivingController):
         near = [b for b in blockers if 0.0 < b[0] < self.CORNER_OBS_DIST]
         if not near:
             return cap
-        d_near = min(b[0] for b in near)
-        upto = min(len(angles) - 1, int(d_near / 10.0) + 1)
-        if upto >= 1:
+        # 장애물마다 그 지점까지 도로가 크게 꺾이면, 그 지점에서 CORNER_OBS_SPEED가 되도록 감속 계획
+        # (claude-11 60.7%: 가장 가까운 장애물(직선, 13m)만 보고 47m 앞 코너 안 장애물을 놓쳐
+        #  153km/h로 진입, 바깥으로 밀려 충돌)
+        v_obs = self.CORNER_OBS_SPEED / 3.6
+        for d, m, hw in near:
+            upto = min(len(angles) - 1, int(d / 10.0) + 1)
+            if upto < 1:
+                continue
             turn = max(abs(_angle_diff(angles[i], angles[0])) for i in range(upto + 1))
             if turn > self.CORNER_OBS_TURN:
-                cap = min(cap, self.CORNER_OBS_SPEED)
+                allowed = math.sqrt(v_obs * v_obs + 2.0 * self.BRAKE_DECEL * max(0.0, d - self.CORNER_OBS_BUFFER))
+                cap = min(cap, allowed * 3.6)
         if abs(target - to_middle) > self.BIG_SHIFT:
             cap = min(cap, self.BIG_SHIFT_SPEED)
         return cap
@@ -365,6 +385,7 @@ class DrivingClient(DrivingController):
         speed_mps = max(0.0, speed) / 3.6
         look = _clamp(speed_mps * self.PP_LOOK_SEC, self.PP_LOOK_MIN, self.PP_LOOK_MAX)
         max_lateral = self.MAX_LATERAL_DEG
+        shift_cap = self.max_shift_deg(speed)
         if avoid_dist is not None:
             look_min = max(self.AVOID_LOOKAHEAD_MIN, speed_mps * self.AVOID_LOOK_MIN_SEC)
             look = _clamp(avoid_dist * self.AVOID_LOOKAHEAD_RATIO, look_min, look)
@@ -380,7 +401,7 @@ class DrivingClient(DrivingController):
         dy = py - to_middle
         want = math.atan2(dy, px)
         # 옆으로 옮기는 각도는 예전 조향과 같은 상한 (claude-04: 상한이 없어 140km/h에서 24도로 꺾여 반대편 벽까지)
-        cap = math.radians(max_lateral)
+        cap = math.radians(min(max_lateral, shift_cap))
         want = keep + _clamp(want - keep, -cap, cap)
         alpha = want - math.radians(moving_angle)
         dist = math.hypot(px, dy)
