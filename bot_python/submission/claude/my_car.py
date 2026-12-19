@@ -59,6 +59,8 @@ class DrivingClient(DrivingController):
         self.PATH_SLOW_DIST = 50.0      # 현재 진로에 장애물이 이 거리 안에 있으면 감속 (m)
         self.PATH_SLOW_BASE = 25.0      # 그때 목표 속도 = BASE + 거리 x PER_M (km/h)
         self.PATH_SLOW_PER_M = 1.5
+        self.PATH_AVOID_DEG = 20.0      # 비킬 수 있는지 계산할 때 가정하는 회피 각도 (도)
+        self.PATH_REACT_SEC = 0.5       # 반응 시간 (초)
         self.CORNER_OBS_DIST = 60.0     # 이 거리 안 장애물까지 도로가 크게 꺾이면 감속 (m)
         self.CORNER_OBS_TURN = 30.0     # '크게 꺾임' 기준 (도)
         self.CORNER_OBS_SPEED = 55.0    # 그때 목표 속도 상한 (km/h)
@@ -147,7 +149,7 @@ class DrivingClient(DrivingController):
         target_speed = self.compute_target_speed(speed, angles)
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
-        target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle))
+        target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
         target_speed = min(target_speed, self.avoid_speed_cap(blockers, angles, to_middle, target))
         throttle, brake = self.speed_control(speed, target_speed)
 
@@ -289,13 +291,20 @@ class DrivingClient(DrivingController):
             return best, True
         return best, False
 
-    def path_speed_cap(self, blockers, to_middle):
-        """지금 진로(현재 to_middle)에 걸친 장애물이 가까우면 거리에 비례해 속도 상한."""
+    def path_speed_cap(self, blockers, to_middle, speed):
+        """지금 진로(현재 to_middle)에 걸친 장애물이 가까우면 거리에 비례해 속도 상한.
+        남은 거리 안에 옆으로 비킬 수 있으면 감속하지 않는다
+        (시작점 로그: 이 상한이 브레이크 틱의 절반을 차지. 이미 비키는 중인데도 감속)."""
         cap = self.MAX_SPEED
         clearance_extra = self.CAR_HALF_WIDTH + self.OBS_MARGIN
+        speed_mps = max(0.0, speed) / 3.6
+        sin_avoid = math.sin(math.radians(self.PATH_AVOID_DEG))
         for d, m, hw in blockers:
-            if 0.0 < d < self.PATH_SLOW_DIST and abs(to_middle - m) < hw + clearance_extra:
-                cap = min(cap, self.PATH_SLOW_BASE + d * self.PATH_SLOW_PER_M)
+            overlap = hw + clearance_extra - abs(to_middle - m)   # 더 비켜야 하는 거리 (m)
+            if 0.0 < d < self.PATH_SLOW_DIST and overlap > 0.0:
+                need = overlap / sin_avoid + speed_mps * self.PATH_REACT_SEC
+                if d < need:
+                    cap = min(cap, self.PATH_SLOW_BASE + d * self.PATH_SLOW_PER_M)
         return cap
 
     def avoid_speed_cap(self, blockers, angles, to_middle, target):
