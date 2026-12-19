@@ -22,10 +22,12 @@ class DrivingClient(DrivingController):
         # 속도
         self.MAX_SPEED = 150.0          # 직선 최고 목표 속도 (km/h)
         self.MIN_CORNER_SPEED = 45.0    # 아무리 급한 코너라도 이 이하로는 목표를 잡지 않음
-        self.CORNER_GRIP = 13.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
+        self.CURVE_SPAN_MAX = 3         # 곡률을 잴 구간 길이 최대 (x10m)
+        self.CORNER_GRIP = 16.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
         self.BRAKE_DECEL = 10.0         # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크 (claude-05 로그: brake 1.0에서 실제 약 13)
         self.SPEED_DEADBAND = 4.0       # 목표 속도와 이 정도 차이 안에서는 반 스로틀 유지
-        self.BRAKE_GAIN = 1.0 / 25.0    # (현재속도-목표속도) 1km/h당 brake 증가량
+        self.BRAKE_GAIN = 1.0 / 10.0    # (현재속도-목표속도) 1km/h당 brake 증가량
+                                        # (claude-16 98%: 1/25로는 헤어핀 앞에서 brake 0.23, 73km/h로 진입해 출구 장애물 충돌)
 
         # 조향
         self.LATERAL_GAIN_DEG = 1.0     # 목표 차선까지 횡오차를 각도로 바꿀 때 배율
@@ -424,19 +426,25 @@ class DrivingClient(DrivingController):
         if len(angles) < 2:
             return self.MAX_SPEED
         target_mps = self.MAX_SPEED / 3.6
-        n = len(angles)
+        # 차 위치(0m, 도로 방향 0도)를 첫 점으로 넣는다. 점 i는 10 x i m 앞
+        # (claude-17 98%: 0~10m 사이 꺾임(52도)을 보지 못해 헤어핀 안에서도 목표 70km/h)
+        pts = [0.0] + list(angles)
+        n = len(pts)
         for i in range(n - 1):
-            j = min(i + 3, n - 1)
-            span = j - i
-            if span <= 0:
-                continue
-            turn = abs(_angle_diff(angles[j], angles[i])) / span   # 10m당 꺾이는 각도
+            # 10m당 꺾이는 각도: 10/20/30m 구간 중 가장 급한 값
+            # (claude-15 23.6%: 30m 평균으로는 반경 15m 헤어핀을 34m로 봐서 68km/h로 진입, 덜 돌아 장애물 스침)
+            turn = 0.0
+            for span in range(1, self.CURVE_SPAN_MAX + 1):
+                j = i + span
+                if j >= n:
+                    break
+                turn = max(turn, abs(_angle_diff(pts[j], pts[i])) / span)
             if turn < 1.0:
                 continue
             radius = 10.0 / math.radians(turn)
             corner_mps = math.sqrt(self.CORNER_GRIP * radius)
             corner_mps = max(corner_mps, self.MIN_CORNER_SPEED / 3.6)
-            dist = 10.0 * (i + 1)
+            dist = 10.0 * i
             allowed = math.sqrt(corner_mps * corner_mps + 2.0 * self.BRAKE_DECEL * dist)
             if allowed < target_mps:
                 target_mps = allowed
