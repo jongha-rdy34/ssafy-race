@@ -33,6 +33,7 @@ class DrivingClient(DrivingController):
         self.AVOID_MAX_LATERAL_DEG = 40.0   # 장애물 회피 중 횡오차 보정 각도 상한
         self.AVOID_LOOKAHEAD_RATIO = 0.5    # 회피 중 lookahead = 장애물 거리 x 이 값
         self.AVOID_LOOKAHEAD_MIN = 6.0
+        self.AVOID_LOOK_MIN_SEC = 0.6       # 회피 중에도 lookahead는 속도(m/s) x 이 시간 이상
         self.AVOID_LATERAL_DROP = 0.4       # 60km/h 초과 1km/h당 회피 상한을 줄이는 각도 (110km/h면 20도)
         self.TIGHT_GAP = 1.0                # 필요 간격보다 이만큼 이상 여유가 있으면 추가 비용 없음 (m)
         self.TIGHT_GAP_COST = 4.0
@@ -43,6 +44,12 @@ class DrivingClient(DrivingController):
         self.STEER_HIGH_SPEED = 100.0   # 이 속도부터 나눗수를 더 키움 (100km/h:45 -> 150km/h:70)
         self.STEER_DIV_HIGH_SLOPE = 0.25
         self.YAW_DAMP = 2.0             # 진행 각도 변화량(도/틱) x 이 값만큼 반대로 보정 (도)
+        self.PP_LOOK_SEC = 1.0          # pure pursuit 목표점 거리 = 속도(m/s) x 이 시간
+        self.PP_LOOK_MIN = 8.0
+        self.PP_LOOK_MAX = 45.0
+        self.PP_S0 = 6.0                # 곡률 -> 조향 배율 = S0 + SV x 속도(km/h)
+        self.PP_SV = 0.1                # (직선에서 예전 조향과 같은 세기. 속도^2 회귀값은 고속에서 2배 세서 claude-03에서 +-7m 진동)
+        self.PP_DAMP = 0.035            # 진행 각도 변화 1도/틱당 줄이는 조향
 
         # 주행 라인
         self.EDGE_MARGIN = 4.0          # 도로 가장자리(페널티 경계)에서 이만큼 안쪽까지만 사용 (m). 2.5는 가드레일 접촉
@@ -352,43 +359,40 @@ class DrivingClient(DrivingController):
         return cap
 
     def compute_steering(self, speed, to_middle, moving_angle, angles, target, avoid_dist):
-        """전방 도로 각도 + 목표 차선 횡오차를 합친 조향값."""
-        idx = int(speed / 45.0)
-        if angles:
-            idx = min(idx, len(angles) - 1)
-            ref_angle = angles[idx] if idx > 0 else 0.0
-        else:
-            ref_angle = 0.0
-
+        """Pure pursuit: 전방 도로 모양으로 목표 차선 위 L m 앞 점을 만들고, 그 점을 지나는 곡률로 조향.
+        (claude-02 로그 61%·68%·96.6%: 예전 방식은 20~30m 앞 도로 각도를 그대로 따라가
+         코너 안쪽을 깎다가 안쪽 장애물·벽에 충돌 -> 목표 차선을 기하적으로 따라가게 변경)"""
         speed_mps = max(0.0, speed) / 3.6
-        lookahead = max(8.0, speed_mps * 1.4)
+        look = _clamp(speed_mps * self.PP_LOOK_SEC, self.PP_LOOK_MIN, self.PP_LOOK_MAX)
         max_lateral = self.MAX_LATERAL_DEG
         if avoid_dist is not None:
-            # 장애물이 가까울수록 짧게 보고 세게 옆으로 (5차 주행: 회피 중 곡률 항에 밀려 충분히 못 비킴)
-            lookahead = _clamp(avoid_dist * self.AVOID_LOOKAHEAD_RATIO, self.AVOID_LOOKAHEAD_MIN, lookahead)
-            # 고속에서는 상한을 낮춤 (8차 주행: 100km/h에서 40도로 꺾어 반대편 가장자리까지 넘어감)
+            look_min = max(self.AVOID_LOOKAHEAD_MIN, speed_mps * self.AVOID_LOOK_MIN_SEC)
+            look = _clamp(avoid_dist * self.AVOID_LOOKAHEAD_RATIO, look_min, look)
             max_lateral = _clamp(self.AVOID_MAX_LATERAL_DEG - (speed - 60.0) * self.AVOID_LATERAL_DROP,
                                  self.MAX_LATERAL_DEG * 0.8, self.AVOID_MAX_LATERAL_DEG)
-        lateral_err = target - to_middle                       # + 이면 오른쪽으로 가야 함
-        lateral_deg = math.degrees(math.atan2(lateral_err, lookahead)) * self.LATERAL_GAIN_DEG
-        lateral_deg = _clamp(lateral_deg, -max_lateral, max_lateral)
 
-        # 각도 오차(도)를 steering으로 바꾸는 나눗수. 작을수록 세게 꺾는다.
-        # (1차 주행 로그: 템플릿 값(60km/h에서 90)은 코너 출구에서 30도 넘게 덜 돌아 장애물에 충돌)
-        steer_factor = self.STEER_DIV_BASE + speed * self.STEER_DIV_PER_KMH
-        if speed > self.STEER_HIGH_SPEED:
-            # 고속에서는 차 반응이 늦어 같은 세기로 꺾으면 좌우로 진동 (4차 주행 150km/h에서 +-8m)
-            steer_factor += (speed - self.STEER_HIGH_SPEED) * self.STEER_DIV_HIGH_SLOPE
-        steer_factor = _clamp(steer_factor, self.STEER_DIV_MIN, self.STEER_DIV_MAX)
+        tx, ty, th = _path_point(angles, look)
+        nx, ny = -math.sin(th), math.cos(th)            # 오른쪽 법선
+        # 지금 차선 그대로 가는 점(도로 따라가기)과 목표 차선 점의 방향 차이 = 옆으로 옮기는 각도
+        keep = math.atan2(ty + ny * to_middle - to_middle, tx + nx * to_middle)
+        px = tx + nx * target
+        py = ty + ny * target
+        dy = py - to_middle
+        want = math.atan2(dy, px)
+        # 옆으로 옮기는 각도는 예전 조향과 같은 상한 (claude-04: 상한이 없어 140km/h에서 24도로 꺾여 반대편 벽까지)
+        cap = math.radians(max_lateral)
+        want = keep + _clamp(want - keep, -cap, cap)
+        alpha = want - math.radians(moving_angle)
+        dist = math.hypot(px, dy)
+        curvature = 2.0 * math.sin(alpha) / max(dist, 1.0)
+        steering = curvature * (self.PP_S0 + self.PP_SV * speed)
 
-        # 감쇠: 진행 각도가 빠르게 변하는 중이면 미리 반대로 덜 꺾는다
-        damp_deg = 0.0
+        # 감쇠: 진행 각도가 빠르게 변하는 중이면 그만큼 덜 꺾는다
         if speed > 20.0 and self.prev_moving_angle is not None:
             rate = _clamp(moving_angle - self.prev_moving_angle, -15.0, 15.0)
-            damp_deg = self.YAW_DAMP * rate
+            steering -= self.PP_DAMP * rate
         self.prev_moving_angle = moving_angle
-
-        return (ref_angle + lateral_deg - moving_angle - damp_deg) / (steer_factor + 0.001)
+        return steering
 
     def compute_target_speed(self, speed, angles):
         """전방 코너 곡률과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
@@ -485,6 +489,26 @@ def _num(value, default=0.0):
 
 def _finite(v):
     return v == v and v not in (float("inf"), float("-inf"))
+
+
+def _path_point(angles, dist):
+    """도로 좌표계(현재 도로 방향 x, 오른쪽 y)에서 중앙선을 따라 dist m 간 점과 그 점의 도로 방향(rad)."""
+    x = y = 0.0
+    h_prev = 0.0
+    remain = dist
+    for a in angles:
+        h = math.radians(a)
+        hm = 0.5 * (h_prev + h)
+        step = min(10.0, remain)
+        x += step * math.cos(hm)
+        y += step * math.sin(hm)
+        remain -= step
+        if remain <= 0.0:
+            return x, y, h_prev + (h - h_prev) * (step / 10.0)
+        h_prev = h
+    x += remain * math.cos(h_prev)
+    y += remain * math.sin(h_prev)
+    return x, y, h_prev
 
 
 def _clamp(v, lo, hi):
