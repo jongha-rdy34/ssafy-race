@@ -23,7 +23,7 @@ class DrivingClient(DrivingController):
         self.MAX_SPEED = 150.0          # 직선 최고 목표 속도 (km/h)
         self.MIN_CORNER_SPEED = 45.0    # 아무리 급한 코너라도 이 이하로는 목표를 잡지 않음
         self.CORNER_GRIP = 11.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
-        self.BRAKE_DECEL = 7.0          # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크
+        self.BRAKE_DECEL = 10.0         # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크 (claude-05 로그: brake 1.0에서 실제 약 13)
         self.SPEED_DEADBAND = 4.0       # 목표 속도와 이 정도 차이 안에서는 반 스로틀 유지
         self.BRAKE_GAIN = 1.0 / 25.0    # (현재속도-목표속도) 1km/h당 brake 증가량
 
