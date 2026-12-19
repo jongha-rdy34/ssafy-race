@@ -1,6 +1,7 @@
 # 제출본 (claude) - 시작점: bot_python/KJHver/my_car_KJHver.py (커밋 d182f21)
 from DrivingInterface.drive_controller import DrivingController
 import math
+import numpy as np
 
 
 class DrivingClient(DrivingController):
@@ -72,6 +73,13 @@ class DrivingClient(DrivingController):
         self.LANE_STEP = 0.5            # 후보 차선 간격 (m)
         self.LANE_HOLD_COST = 0.5       # 직전 목표 차선을 유지하려는 가중치 (흔들림 방지)
         self.OBS_SPEED_CAP = 90.0       # 피할 공간이 없을 때 목표 속도 상한 (km/h)
+        self.STATION_GAP = 8.0          # 이 거리 안에 붙은 장애물은 한 구간으로 묶어 동시에 피함 (m)
+        self.MAX_STATIONS = 5           # 계획에 넣는 구간 수
+        self.PLAN_SHIFT_DEG = 14.0      # 구간 사이 옆으로 옮길 수 있다고 보는 각도 (도)
+        self.PLAN_FIRST_SLACK = 2.0     # 첫 구간까지 거리에 더하는 여유 (m)
+        self.SHIFT_OVER_COST = 6.0      # 가능한 횡이동을 넘는 1m당 비용
+        self.BLOCK_COST = 100.0         # 장애물과 겹치는 차선 비용
+        self.BLOCK_COST_PER_M = 20.0
 
         # 상대 차량 (배틀 대비, 타임어택에는 영향 없음)
         self.OPP_RANGE = 40.0           # 이 거리 안의 앞차만 장애물로 취급 (m)
@@ -226,7 +234,10 @@ class DrivingClient(DrivingController):
         return blockers
 
     def choose_lane(self, blockers, to_middle, base_line, lane_limit):
-        """장애물을 피하는 후보 차선 중 비용이 가장 낮은 곳. 반환: (목표 to_middle, 피할 곳이 없었는지)."""
+        """장애물을 거리순 '구간'으로 묶어 구간마다 지날 차선을 정하는 순차 계획 (DP).
+        반환: (첫 구간의 목표 to_middle, 피할 곳이 없었는지).
+        (claude-01 로그 34.1%: 14m 앞 장애물과 40m 앞 장애물을 한 차선으로 동시에 피하려다
+         14m 앞 장애물 앞을 가로질러 충돌, 약 12초 손실 -> 구간별로 따로 피하도록 변경)"""
         if not blockers:
             self.commit_m = None
             self.commit_side = 0
@@ -234,62 +245,77 @@ class DrivingClient(DrivingController):
 
         clearance_extra = self.CAR_HALF_WIDTH + self.OBS_MARGIN
 
-        # 가장 가까운 장애물에 대해 한 번 정한 통과 방향을 유지 (8차 주행: 10~17m 앞에서 방향이 뒤집혀 충돌)
-        nearest = None
-        for d, m, hw in blockers:
-            if 0.0 < d < self.CROSS_DIST and (nearest is None or d < nearest[0]):
-                nearest = (d, m, hw)
+        # 거리순 구간 만들기
+        stations = []
+        for d, m, hw in sorted(blockers, key=lambda b: b[0]):
+            if stations and d - stations[-1][0] < self.STATION_GAP:
+                stations[-1][1].append((m, hw))
+            else:
+                stations.append([d, [(m, hw)]])
+        stations = stations[:self.MAX_STATIONS]
+
+        n = int(2 * lane_limit / self.LANE_STEP) + 1
+        lanes = -lane_limit + self.LANE_STEP * np.arange(n)
+        slope = math.tan(math.radians(self.PLAN_SHIFT_DEG))
+        shift = np.abs(lanes[None, :] - lanes[:, None])      # [이전 차선, 다음 차선]
+
+        # 가장 가까운 장애물에 대해 한 번 정한 통과 방향을 유지 (8차 주행: 막판에 방향이 뒤집혀 충돌)
+        first_d, first_obs = stations[0]
+        nearest_m = min(first_obs, key=lambda o: abs(o[0] - to_middle))[0]
         committed_side = 0
-        if nearest is not None and self.commit_m is not None and abs(self.commit_m - nearest[1]) < 0.6:
+        if (first_d < self.CROSS_DIST and self.commit_m is not None
+                and abs(self.commit_m - nearest_m) < 0.6):
             committed_side = self.commit_side
 
-        best = None
-        best_cost = None
-        n = int(2 * lane_limit / self.LANE_STEP) + 1
-        for k in range(n):
-            lane = -lane_limit + k * self.LANE_STEP
-            # 지금 위치에서 덜 움직이는 차선을 우선 (2차 주행: 장애물 왼쪽에 있으면서 오른쪽으로 건너가다 충돌)
-            cost = (self.LANE_MOVE_COST * abs(lane - to_middle)
-                    + self.LANE_BASE_COST * abs(lane - base_line)
-                    + self.LANE_HOLD_COST * abs(lane - self.prev_target))
-            hit = False
-            for d, m, hw in blockers:
-                if abs(lane - m) < hw + clearance_extra:
-                    hit = True
-                    break
-            if hit:
-                continue
-            # 가까운 장애물 앞을 가로질러야 하는 차선은 큰 비용 (회피 방향을 막판에 뒤집지 않도록)
-            # 장애물 중심이 현재 위치와 후보 차선 사이에 있을 때만 '가로지르기'로 본다
-            # (5차 주행: 장애물에 걸친 상태면 양쪽 다 가로지르기로 판정돼 막판에 방향이 뒤집힘)
-            for d, m, hw in blockers:
-                if d < self.CROSS_DIST:
-                    lo, hi = min(to_middle, lane), max(to_middle, lane)
-                    if lo < m < hi:
-                        cost += self.CROSS_COST
-                # 겨우 통과하는 틈보다 여유 있는 차선을 선호
-                gap = abs(lane - m) - (hw + clearance_extra)
-                if d < self.CROSS_DIST and gap < self.TIGHT_GAP:
-                    cost += self.TIGHT_GAP_COST * (self.TIGHT_GAP - gap)
-            if committed_side != 0 and (lane - nearest[1]) * committed_side < 0:
-                cost += self.CROSS_COST
-            if best_cost is None or cost < best_cost:
-                best_cost = cost
-                best = lane
+        def lane_cost(obs_list):
+            """구간에서 차선별 비용과 막힘 여부. 장애물과 겹치면 큰 비용."""
+            cost = self.LANE_BASE_COST * np.abs(lanes - base_line)
+            hit = np.zeros(n, dtype=bool)
+            for m, hw in obs_list:
+                gap = np.abs(lanes - m) - (hw + clearance_extra)
+                over = gap < 0.0
+                hit |= over
+                cost = cost + np.where(over, self.BLOCK_COST - self.BLOCK_COST_PER_M * gap, 0.0)
+                cost = cost + np.where((~over) & (gap < self.TIGHT_GAP),
+                                       self.TIGHT_GAP_COST * (self.TIGHT_GAP - gap), 0.0)
+            return cost, hit
 
-        if nearest is not None and best is not None:
-            self.commit_m = nearest[1]
-            self.commit_side = 1 if best > nearest[1] else -1
+        def shift_cost(sh, dd):
+            allowed = max(dd, 0.0) * slope
+            return self.LANE_MOVE_COST * sh + self.SHIFT_OVER_COST * np.maximum(sh - allowed, 0.0)
+
+        # 첫 구간: 현재 위치에서 출발
+        d_eff = max(first_d, 0.0) + self.PLAN_FIRST_SLACK
+        costs, hits = lane_cost(first_obs)
+        costs = (costs + shift_cost(np.abs(lanes - to_middle), d_eff)
+                 + self.LANE_HOLD_COST * np.abs(lanes - self.prev_target))
+        if committed_side != 0:
+            costs = costs + np.where((lanes - nearest_m) * committed_side < 0, self.CROSS_COST, 0.0)
+        back = []
+        prev_d = first_d
+        for d, obs_list in stations[1:]:
+            total = costs[:, None] + shift_cost(shift, d - max(prev_d, 0.0))
+            arg = np.argmin(total, axis=0)
+            lc, lh = lane_cost(obs_list)
+            costs = total[arg, np.arange(n)] + lc
+            hits = hits[arg] | lh
+            back.append(arg)
+            prev_d = d
+
+        # 끝 구간에서 최선 -> 첫 구간 차선으로 역추적
+        j = int(np.argmin(costs))
+        blocked = bool(hits[j])
+        for arg in reversed(back):
+            j = int(arg[j])
+        best = float(lanes[j])
+
+        if first_d < self.CROSS_DIST:
+            self.commit_m = nearest_m
+            self.commit_side = 1 if best > nearest_m else -1
         else:
             self.commit_m = None
             self.commit_side = 0
-
-        if best is None:
-            # 피할 공간 없음: 가장 가까운 장애물에서 가장 먼 쪽으로
-            d, m, hw = min(blockers, key=lambda b: b[0])
-            best = -lane_limit if m > 0 else lane_limit
-            return best, True
-        return best, False
+        return best, blocked
 
     def path_speed_cap(self, blockers, to_middle, speed):
         """지금 진로(현재 to_middle)에 걸친 장애물이 가까우면 거리에 비례해 속도 상한.
