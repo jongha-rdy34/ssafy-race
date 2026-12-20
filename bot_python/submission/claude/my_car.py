@@ -102,7 +102,7 @@ class DrivingClient(DrivingController):
         self.SHIFT_OVER_COST = 6.0      # 가능한 횡이동을 넘는 1m당 비용
         self.BLOCK_COST = 100.0         # 장애물과 겹치는 차선 비용
         self.BLOCK_COST_PER_M = 20.0
-        self.INSIDE_TURN_DEG = 40.0     # 장애물 직전에 이만큼 꺾이는 급코너면 (도)
+        self.INSIDE_TURN_DEG = 50.0     # 장애물 직전에 이만큼 꺾이는 급코너면 (도)
         self.INSIDE_TURN_SPAN = 40.0    # 장애물 직전 이 거리 동안의 꺾임을 본다 (m)
         self.INSIDE_PASS_COST = 40.0    # 그 코너 안쪽으로 장애물을 지나가는 비용
 
@@ -134,6 +134,7 @@ class DrivingClient(DrivingController):
         self.wrong_way_count = 0
         self.tick = 0
         self.cur_speed = 0.0
+        self.inside_obs = {}            # 바깥 통과로 정한 장애물 {to_middle: 코너 방향}
 
         #
         # Editing area ends
@@ -270,6 +271,7 @@ class DrivingClient(DrivingController):
         if not blockers:
             self.commit_m = None
             self.commit_side = 0
+            self.inside_obs = {}
             return base_line, False
 
         clearance_extra = self.CAR_HALF_WIDTH + self.OBS_MARGIN
@@ -300,6 +302,9 @@ class DrivingClient(DrivingController):
             if (to_middle - nearest_m) * committed_side < -(self.OBS_HALF_WIDTH + clearance_extra):
                 committed_side = 0
 
+        seen = set(round(m, 1) for d, m, hw in blockers)
+        self.inside_obs = dict((k, v) for k, v in self.inside_obs.items() if k in seen)
+
         def turn_before(d):
             """장애물 직전 INSIDE_TURN_SPAN m 동안 도로가 꺾인 각도 (+ 오른쪽)."""
             if not angles:
@@ -317,8 +322,14 @@ class DrivingClient(DrivingController):
             for m, hw in obs_list:
                 # 급코너 직후 장애물은 바깥쪽으로 통과: 안쪽으로 지나가면 출구에서 차가 바깥으로 밀려
                 # 장애물에 닿음 (claude-46/49: 23.6·64.9·68.3% 세 번 모두 안쪽 통과 중 충돌)
+                # 한 번 판정한 장애물은 지나갈 때까지 유지 (코너에 들어서면 남은 꺾임이 줄어 판정이 풀려
+                #  장애물 바로 앞에서 안쪽으로 뒤집히는 것 방지). 40도로는 94.8%의 42도 코너까지 걸려
+                #  안쪽에 있던 차가 장애물 앞을 6m 가로지르다 충돌(claude-50) -> 50도
+                key = round(m, 1)
                 if abs(turn) >= self.INSIDE_TURN_DEG:
-                    side = 1.0 if turn > 0 else -1.0
+                    self.inside_obs[key] = 1.0 if turn > 0 else -1.0
+                side = self.inside_obs.get(key, 0.0)
+                if side != 0.0:
                     cost = cost + np.where((lanes - m) * side > 0, self.INSIDE_PASS_COST, 0.0)
                 gap = np.abs(lanes - m) - (hw + clearance_extra)
                 over = gap < 0.0
