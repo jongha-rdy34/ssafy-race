@@ -142,6 +142,7 @@ def main():
         lastcol = None
         best_prog = 0.0
         best_t = time.time()
+        sim_t0 = sim_t1 = None
         result = "timeout"
         while time.time() - t0 < MAX_SEC:
             try:
@@ -155,6 +156,7 @@ def main():
             prog = u.ac_player_lap_progress
             if tstart is None and v > 1:
                 tstart = time.time()
+                sim_t0 = s.timestamp
             if col.has_collided and col.time_stamp != lastcol:
                 lastcol = col.time_stamp
                 if not collisions or collisions[-1][1] != col.object_name:
@@ -167,6 +169,7 @@ def main():
                 print("  t=%3ds prog %5.1f%% v %5.1f" % (time.time() - t0, prog, v), flush=True)
             if u.ac_RaceComplete_YN:
                 result = "complete"
+                sim_t1 = s.timestamp
                 break
             if bot.poll() is not None:
                 result = "bot exited (code %s)" % bot.returncode
@@ -176,6 +179,15 @@ def main():
                 break
             time.sleep(1.0)   # 너무 자주 물으면 시뮬레이터가 느려진다
 
+        try:
+            info["sim_lap_s"] = round((sim_t1 - sim_t0) / 1e9, 1)   # 시뮬레이터 시계 기준 (렉 영향 없음)
+        except Exception:
+            pass
+        try:
+            a = c.getAlgoAdminAPI('')
+            info["admin_times"] = [a.ac_player_first_lap_time, a.ac_PlayerRaceTimes]
+        except Exception as e:
+            info["admin_times"] = "n/a: %s" % e
         info.update({"result": result, "progress": round(best_prog, 1),
                      "lap_time_s": round(time.time() - tstart, 1) if (tstart and result == "complete") else None,
                      "collision_events": collisions})
