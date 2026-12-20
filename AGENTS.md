@@ -50,7 +50,7 @@
 - **수정 대상은 사용자가 지정한 파일 하나뿐이다.** 지정이 없으면 먼저 묻는다.
   - 탐색 단계: 담당자의 `bot_python/<이니셜>ver/my_car.py` (KJHver, LJAver, SJMver)
   - 통합·고도화 단계: `bot_python/my_car.py` (통합본 = 정규 리그 제출본)
-  - 제출본 경쟁 단계(12/16~): `bot_python/submission/<claude|codex>/my_car.py`. 규칙과 작업 루프는 `bot_python/submission/README.md`
+  - 고도화 단계(12/21~): 작업자별 `bot_python/submission/<폴더>/my_car.py` (KJH: claude·codex, LJA, SJM). 기준 봇·규칙·작업 루프·최고 기록 검증 순서는 `bot_python/submission/README.md`
   - 시뮬레이터 주행·측정은 `tools/sim/race_run.py`로 할 수 있다(Windows, 시뮬레이터가 있는 PC). 아래 "시뮬레이터는 ... 직접 돌릴 수 없다"는 그 도구가 없는 환경 기준
   - 다른 팀원의 버전 폴더는 참고용으로 읽기만 한다. 고치거나 내 폴더로 통째로 복사하지 않는다.
   - `bot_python/DrivingInterface/`, `templates/`, `docs/`, `downloads/`, `settings/`는 읽기 전용.

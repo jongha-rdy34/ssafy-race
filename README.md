@@ -20,12 +20,14 @@ ssafy-race/
 │  ├─ LJAver/my_car.py
 │  ├─ SJMver/my_car.py
 │  ├─ my_car.py           통합본 (기존 계획. 지금은 아래 submission/ 사용)
-│  ├─ submission/         ★ 제출본 경쟁 (Claude vs Codex). 규칙·프롬프트는 submission/README.md
-│  │  ├─ claude/my_car.py 바로 업로드 가능한 제출 파일 + 기록.md
-│  │  └─ codex/my_car.py
+│  ├─ submission/         ★ 팀원별 에이전트 작업 폴더. 기준 봇·규칙·작업 루프는 submission/README.md
+│  │  ├─ claude/          KJH(Claude): my_car.py + 기록.md + MMDD_NNNsec/ 최고 기록 백업 + 실험정리_1220.md
+│  │  ├─ codex/           KJH(Codex)
+│  │  └─ LJA/, SJM/       팀원별 폴더 (처음 시작할 때 기준 봇을 복사해 만든다)
 │  └─ DrivingInterface/   공식 인터페이스(drive_controller.py, airsim). 모든 버전이 공유. 수정 금지
 │
 ├─ tools/sim/             시뮬레이터 자동 주행·측정 (Windows, Python 3.7): race_run.py, set_map.py, logwrap.py
+│                          주행 로그 분석: analyze.py, 차선 선택 재계산: lane_replay.py
 ├─ runs/                  race_run.py 결과 (git 제외)
 ├─ verify/                시뮬레이터 없이 도는 검사 (어느 OS든 Python 3.7+)
 │  ├─ check_submission.py 대회 규칙 위반 정적 검사
@@ -93,12 +95,12 @@ python verify/smoke_test.py bot_python/KJHver/my_car.py         # "결과: 통�
 | 1. 탐색 | ~12/14 | 자기 `<이니셜>ver/my_car.py`만 | 각자 Map 61 완주 봇을 처음부터 끝까지 만든다. 기능을 나눠 맡지 않고 접근을 다양하게 |
 | 2. 비교 | 12/15 | 없음 | 세 버전을 같은 기준으로 비교: Map 61 3회 주행의 **최악 기록**, 완주율, 충돌 횟수 → `records/주행기록.md` |
 | 3. 통합 | 12/15~ | `bot_python/my_car.py` | 1위 버전을 통합본으로 복사. 다른 버전의 좋은 부분을 **하나씩** 옮기고, 옮길 때마다 기록이 나아질 때만 유지 |
-| 4. 고도화 | ~12/26 | `bot_python/my_car.py` | 역할(속도·조향 / 장애물 회피 / 사고 복구)을 나눠 함수 단위로 다듬기 |
+| 4. 고도화 | 12/21~12/25 | `bot_python/submission/<폴더>/my_car.py` | 팀원 각자 에이전트에게 기준 봇(현재 205초)을 맡겨 개선. 영역은 나누지 않는다. 최고 기록 갱신 → 3회 검증 → 보고 → 서버 제출 (`bot_python/submission/README.md`) |
 | 5. 마감 | 12/26 최종본, 12/27 실험 금지 | 없음 | 정규 리그는 **마지막 제출**이 최종 순위 |
 
 규칙
 - 개인 버전끼리 섞어서 합치지 않는다. 기준 봇 하나에 부품을 옮겨 붙인다.
 - 검사 2종 통과 + Map 61 3회 완주 전에는 통합본에 넣지 않는다.
 - 서버 시험: 탐색 단계의 개인 버전은 **배틀연습-싸피**(같은 싸피맵, 상대 차 있음)나 이벤트 리그(~12/18)에 내서 피드백을 받는다. 정규 리그(타임어택-싸피) 제출은 통합본만.
-- 제출한 커밋에 `submit-MMDD-N` 태그, `records/제출기록.md`에 리그·버전과 함께 기록.
+- 제출한 커밋에 `<폴더>-submit-MMDD-N-<NNN>sec` 태그(예: `claude-submit-1220-2-205sec`), `records/제출기록.md`에 리그·버전과 함께 기록.
 - 빈 폴더는 git에 올라가지 않는다. 각 버전 폴더에 `my_car.py`를 넣어야 공유된다.
