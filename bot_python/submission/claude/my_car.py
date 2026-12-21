@@ -20,7 +20,8 @@ class DrivingClient(DrivingController):
 
         # ---------------- 튜닝 상수 (KJH ver) ---------------- #
         # 속도
-        self.MAX_SPEED = 170.0          # 직선 최고 목표 속도 (km/h) (150은 기어 한계 아님, claude-40에서 181km/h 확인)
+        self.MAX_SPEED = 200.0          # 직선 최고 목표 속도 (km/h) (150은 기어 한계 아님, claude-40에서 181km/h 확인)
+                                        # (12/21: 170 -> 200. claude-pc-13: 최고 204km/h, 8~10% 직선 -0.6초, 198.5초)
         self.MIN_CORNER_SPEED = 45.0    # 아무리 급한 코너라도 이 이하로는 목표를 잡지 않음
         self.HAIRPIN_TURN = 999.0       # 10m 한 구간에서 이 각도 넘게 꺾이면 헤어핀 (도)
         self.HAIRPIN_GRIP = 13.0        # 장애물 근처 헤어핀 허용 횡가속도 (m/s^2)
@@ -87,7 +88,9 @@ class DrivingClient(DrivingController):
         self.CORNER_OBS_DECEL = 10.0    # 그 감속 계획의 감속도 (m/s^2). 일반 코너(10)보다 일찍 감속
                                         # (claude-34 64.9%: 108km/h로 진입, 감속이 계획보다 15km/h 늦어 바깥 장애물 충돌)
         self.CORNER_OBS_TURN = 20.0     # '크게 꺾임' 기준 (도) (claude-14 60.5%: 23도 꺾인 코너 안 장애물을 138km/h로 진입)
-        self.CORNER_OBS_SPEED = 55.0    # 그때 목표 속도 상한 (km/h)
+        self.CORNER_OBS_SPEED = 65.0    # 그때 목표 속도 상한 (km/h)
+                                        # (55 -> 65 재시도: claude-pc-04는 60~80%에서 1초 얻고 33.6% 충돌. 33%는 lead_target으로 해결.
+                                        #  claude-pc-12 61.0%: 코너 안 -4.2 장애물 앞에서 89 -> 48km/h)
         self.BIG_SHIFT = 4.0            # 목표 차선까지 이 이상 비켜야 하면 감속 (m)
         self.BIG_SHIFT_TURN_DEG = 15.0  # 단, 50m 안에서 도로가 이 각도 이상 꺾일 때(코너 근처)만 (도)
                                         # (claude-pc-02-v2 15.3·16.6%: 직선 지그재그에서 59m·55m 앞 장애물을 4.4·4.9m 비키려다
@@ -111,6 +114,9 @@ class DrivingClient(DrivingController):
         self.INSIDE_TURN_DEG = 50.0     # 장애물 직전에 이만큼 꺾이는 급코너면 (도)
         self.INSIDE_TURN_SPAN = 40.0    # 장애물 직전 이 거리 동안의 꺾임을 본다 (m)
         self.INSIDE_PASS_COST = 40.0    # 그 코너 안쪽으로 장애물을 지나가는 비용
+        self.EXIT_OBS_MARGIN = 1.0      # 그런 급코너 직후 장애물은 여유 간격을 이만큼 더 (m)
+                                        # (claude-pc-16 35.9%: 88도 헤어핀 출구에서 목표 1.8(여유 약 1m)보다 2.2m 더 밀려
+                                        #  -2.6 장애물 앞 66 -> 40km/h. 같은 곳 Cylinder59_25 충돌이 pc-07·10에서 반복)
         self.LEAD_MAX_FRAC = 1.0        # 다음 구간 차선을 미리 따라가는 최대 비율
                                         # (claude-pc-10-v2·11 33.4%: 조향이 첫 구간 차선(0.8)만 보다가 6.9 장애물을 지난 뒤
                                         #  11m 앞 1.92 장애물을 위해 -1.8로 꺾어 76 -> 27~30km/h 감속. 기준 주행도 같은 감속)
@@ -341,9 +347,11 @@ class DrivingClient(DrivingController):
                 if abs(turn) >= self.INSIDE_TURN_DEG:
                     self.inside_obs[key] = 1.0 if turn > 0 else -1.0
                 side = self.inside_obs.get(key, 0.0)
+                extra = 0.0
                 if side != 0.0:
                     cost = cost + np.where((lanes - m) * side > 0, self.INSIDE_PASS_COST, 0.0)
-                gap = np.abs(lanes - m) - (hw + clearance_extra)
+                    extra = self.EXIT_OBS_MARGIN
+                gap = np.abs(lanes - m) - (hw + clearance_extra + extra)
                 over = gap < 0.0
                 hit |= over
                 cost = cost + np.where(over, self.BLOCK_COST - self.BLOCK_COST_PER_M * gap, 0.0)
