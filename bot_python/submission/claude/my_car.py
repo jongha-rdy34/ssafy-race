@@ -111,6 +111,9 @@ class DrivingClient(DrivingController):
         self.INSIDE_TURN_DEG = 50.0     # 장애물 직전에 이만큼 꺾이는 급코너면 (도)
         self.INSIDE_TURN_SPAN = 40.0    # 장애물 직전 이 거리 동안의 꺾임을 본다 (m)
         self.INSIDE_PASS_COST = 40.0    # 그 코너 안쪽으로 장애물을 지나가는 비용
+        self.LEAD_MAX_FRAC = 1.0        # 다음 구간 차선을 미리 따라가는 최대 비율
+                                        # (claude-pc-10-v2·11 33.4%: 조향이 첫 구간 차선(0.8)만 보다가 6.9 장애물을 지난 뒤
+                                        #  11m 앞 1.92 장애물을 위해 -1.8로 꺾어 76 -> 27~30km/h 감속. 기준 주행도 같은 감속)
 
         # 상대 차량 (배틀 대비, 타임어택에는 영향 없음)
         self.OPP_RANGE = 40.0           # 이 거리 안의 앞차만 장애물로 취급 (m)
@@ -141,6 +144,7 @@ class DrivingClient(DrivingController):
         self.tick = 0
         self.cur_speed = 0.0
         self.inside_obs = {}            # 바깥 통과로 정한 장애물 {to_middle: 코너 방향}
+        self.plan = []                  # 차선 계획 [(구간 거리, 차선, 장애물 목록)]
 
         #
         # Editing area ends
@@ -180,6 +184,7 @@ class DrivingClient(DrivingController):
         blockers = self.collect_blockers(obstacles, opponents, speed)
         target, blocked = self.choose_lane(blockers, to_middle, base_line, lane_limit, angles)
         self.prev_target = target
+        target = self.lead_target(target, speed)
 
         # 2) 조향
         avoid_dist = None
@@ -274,6 +279,7 @@ class DrivingClient(DrivingController):
         반환: (첫 구간의 목표 to_middle, 피할 곳이 없었는지).
         (claude-01 로그 34.1%: 14m 앞 장애물과 40m 앞 장애물을 한 차선으로 동시에 피하려다
          14m 앞 장애물 앞을 가로질러 충돌, 약 12초 손실 -> 구간별로 따로 피하도록 변경)"""
+        self.plan = []
         if not blockers:
             self.commit_m = None
             self.commit_side = 0
@@ -370,9 +376,12 @@ class DrivingClient(DrivingController):
         # 끝 구간에서 최선 -> 첫 구간 차선으로 역추적
         j = int(np.argmin(costs))
         blocked = bool(hits[j])
+        path = [float(lanes[j])]
         for arg in reversed(back):
             j = int(arg[j])
+            path.insert(0, float(lanes[j]))
         best = float(lanes[j])
+        self.plan = [(stations[k][0], path[k], stations[k][1]) for k in range(len(path))]
 
         if first_d < self.CROSS_DIST:
             self.commit_m = nearest_m
@@ -381,6 +390,24 @@ class DrivingClient(DrivingController):
             self.commit_m = None
             self.commit_side = 0
         return best, blocked
+
+    def lead_target(self, target, speed):
+        """첫 구간이 lookahead 안에 있으면 계획 경로(첫 구간 -> 다음 구간)를 lookahead 지점에서 보간한 차선.
+        다음 구간으로 옮기는 방향이 첫 구간 장애물에서 멀어지는 쪽일 때만 (지그재그에서 첫 장애물 쪽으로 깎지 않게)."""
+        plan = getattr(self, "plan", None) or []
+        if len(plan) < 2:
+            return target
+        d1, l1, obs1 = plan[0]
+        d2, l2, _ = plan[1]
+        look = _clamp(max(0.0, speed) / 3.6 * self.PP_LOOK_SEC, self.PP_LOOK_MIN, self.PP_LOOK_MAX)
+        if d1 >= look or d2 <= d1:
+            return target
+        step = l2 - l1
+        for m, hw in obs1:
+            if (l1 - m) * step < 0.0:
+                return target
+        frac = _clamp((look - max(d1, 0.0)) / (d2 - max(d1, 0.0)), 0.0, self.LEAD_MAX_FRAC)
+        return target + step * frac
 
     def max_shift_deg(self, speed):
         """옆으로 옮길 때 도로 대비 진행 각도 상한 (도). 횡속도가 LAT_SPEED_MAX를 넘지 않게."""
