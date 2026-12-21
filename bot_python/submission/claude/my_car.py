@@ -390,12 +390,21 @@ class DrivingClient(DrivingController):
         clearance_extra = self.CAR_HALF_WIDTH + self.PATH_BRAKE_MARGIN
         speed_mps = max(0.0, speed) / 3.6
         sin_avoid = math.sin(math.radians(min(self.PATH_AVOID_DEG, self.max_shift_deg(speed))))
+        sin_max = math.sin(math.radians(self.PATH_AVOID_DEG))
         for d, m, hw in blockers:
             overlap = hw + clearance_extra - abs(to_middle - m)   # 더 비켜야 하는 거리 (m)
             if 0.0 < d < self.PATH_SLOW_DIST and overlap > 0.0:
                 need = overlap / sin_avoid + speed_mps * self.PATH_REACT_SEC
                 if d < need:
-                    cap = min(cap, self.PATH_SLOW_BASE + d * self.PATH_SLOW_PER_M)
+                    # 남은 거리 안에 비킬 수 있는 가장 빠른 속도까지만 감속
+                    # (claude-pc-01-v2 33.4%: 헤어핀 출구에서 이미 비키는 중인데 25+1.5x거리 공식으로
+                    #  74 -> 24km/h까지 brake 1.0, 약 2초 손실)
+                    # 고속: sin = LAT_SPEED_MAX / v  ->  d = overlap x v / LAT + v x REACT
+                    v_ok = d / (overlap / self.LAT_SPEED_MAX + self.PATH_REACT_SEC)
+                    if v_ok * sin_max < self.LAT_SPEED_MAX:
+                        # 저속: 각도 상한 PATH_AVOID_DEG  ->  d = overlap / sin_max + v x REACT
+                        v_ok = max(0.0, d - overlap / sin_max) / self.PATH_REACT_SEC
+                    cap = min(cap, max(self.PATH_SLOW_BASE, v_ok * 3.6))
         return cap
 
     def avoid_speed_cap(self, blockers, angles, to_middle, target, moving_angle):
