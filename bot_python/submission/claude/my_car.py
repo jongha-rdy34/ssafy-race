@@ -27,7 +27,8 @@ class DrivingClient(DrivingController):
         self.HAIRPIN_OBS_DIST = 120.0   # 이 거리 안의 장애물만 본다 (m)
         self.HAIRPIN_EXIT = 50.0        # 헤어핀 구간 시작부터 이 거리 안에 장애물이 있으면 감속 (m)
         self.CORNER_GRIP = 16.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
-        self.BRAKE_DECEL = 10.0         # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크 (claude-05 로그: brake 1.0에서 실제 약 13)
+        self.BRAKE_DECEL = 12.0         # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크 (claude-05 로그: brake 1.0에서 실제 약 13)
+                                        # (12/21 싸피 PC 기준 주행: 감속 구간 대부분이 brake 1.0으로 끝까지 밟음 -> 10은 여유가 남아 12로)
         self.SPEED_DEADBAND = 4.0       # 목표 속도와 이 정도 차이 안에서는 반 스로틀 유지
         self.BRAKE_GAIN = 1.0 / 12.0    # (현재속도-목표속도) 1km/h당 brake 증가량
                                         # (claude-35 68.1%: 1/25로는 brake 0.25~0.8에 그쳐 헤어핀 내내 계획보다 15km/h 빠름)
