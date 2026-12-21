@@ -89,6 +89,11 @@ class DrivingClient(DrivingController):
         self.CORNER_OBS_TURN = 20.0     # '크게 꺾임' 기준 (도) (claude-14 60.5%: 23도 꺾인 코너 안 장애물을 138km/h로 진입)
         self.CORNER_OBS_SPEED = 55.0    # 그때 목표 속도 상한 (km/h)
         self.BIG_SHIFT = 4.0            # 목표 차선까지 이 이상 비켜야 하면 감속 (m)
+        self.BIG_SHIFT_TURN_DEG = 15.0  # 단, 50m 안에서 도로가 이 각도 이상 꺾일 때(코너 근처)만 (도)
+                                        # (claude-pc-02-v2 15.3·16.6%: 직선 지그재그에서 59m·55m 앞 장애물을 4.4·4.9m 비키려다
+                                        #  85km/h 상한으로 104 -> 89km/h 두 번 brake 1.0, 1.5초 손실.
+                                        #  BIG_SHIFT 7로 아예 끈 claude-pc-07은 35.9% 88도 헤어핀 출구에서 71km/h로 과회전해
+                                        #  Cylinder59_25 충돌 -> 코너 근처에서는 그대로 두고 직선에서만 끈다)
         self.BIG_SHIFT_SPEED = 85.0
         self.OBS_RANGE_MIN = 30.0       # 장애물을 보기 시작하는 최소 거리 (m)
         self.OBS_RANGE_MAX = 80.0       # 장애물을 보는 최대 거리 (m)
@@ -427,7 +432,8 @@ class DrivingClient(DrivingController):
             if turn > self.CORNER_OBS_TURN:
                 allowed = math.sqrt(v_obs * v_obs + 2.0 * self.CORNER_OBS_DECEL * max(0.0, d - self.CORNER_OBS_BUFFER))
                 cap = min(cap, allowed * 3.6)
-        if abs(target - to_middle) > self.BIG_SHIFT:
+        near_turn = max([abs(a) for a in angles[:5]] or [0.0])
+        if abs(target - to_middle) > self.BIG_SHIFT and near_turn >= self.BIG_SHIFT_TURN_DEG:
             cap = min(cap, self.BIG_SHIFT_SPEED)
         return cap
 
