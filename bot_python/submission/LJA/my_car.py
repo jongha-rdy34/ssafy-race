@@ -116,10 +116,15 @@ class DrivingClient(DrivingController):
                                         # (LJA-01 36.1%: 1.0이면 회피 직후 비스듬한 진행 방향을 라인이 이어 가 다음 장애물 앞에서 늦게 비킴, 43km/h까지 감속)
         self.LINE_REG = 0.001           # 직선에서 해가 하나로 정해지도록 중앙 쪽으로 아주 약하게 당김
         self.LINE_QP_ITERS = 30         # 경계 제약 QP(active set) 반복 상한
-        self.LINE_GRIP = 20.0           # 경로 곡률로 코너 속도 계산할 때 횡가속도 (m/s^2). LJA-base-1 실측 30m 평균 16~19
-                                        # (LJA-01: 15면 장애물 때문에 라인을 못 넓히는 헤어핀에서 목표 59~61km/h, 기준 봇 실제 70km/h -> 52km/h까지 과감속)
-        self.LINE_SPEED_FROM = 3        # 곡률을 보는 첫 점 (점 3 = 15m 앞 중심, 5~25m 현). 0~10m는 과감속 (claude-18)
-        self.LINE_OBS_SPAN = 5.0        # 장애물 앞뒤 이 거리 안의 경로 점에 통과 방향 제약 (m)
+        self.LINE_GRIP = 16.0           # 경로 곡률로 코너 속도 계산할 때 횡가속도 (m/s^2). 기준 봇 CORNER_GRIP과 같은 값
+        self.LINE_CHORD = 3             # 곡률은 점 k-3, k, k+3 (30m 현)의 원으로 잰다. 기준 봇의 30m 평균 꺾임과 같은 눈금
+                                        # (LJA-01: 20m 현 + 그립 15는 급헤어핀 목표 59~61km/h로 과감속(기준 봇 실제 70),
+                                        #  LJA-02: 그립 20으로 올리면 78.1% 40도 코너를 130km/h로 들어가 출구 바깥 장애물 충돌)
+        self.LINE_SPEED_FROM = 4        # 곡률을 보는 첫 점 (점 4 = 20m 앞 중심, 5~35m 현). 0~10m는 과감속 (claude-18)
+        self.LINE_OBS_PRE = 10.0        # 장애물 이만큼 앞부터 통과 방향 제약 (m). 미리 비켜 있게
+                                        # (LJA-02 18.6%·64.9%: 앞뒤 5m만 제약하니 차가 라인보다 1~3m 늦게 따라와 장애물에 닿음)
+        self.LINE_OBS_POST = 5.0        # 장애물 이만큼 뒤까지 제약 (m)
+        self.LINE_OBS_EXTRA = 0.3       # 라인 제약에서 장애물 여유 간격에 더하는 값 (m). 추종 오차 여유
         self.WP_FIRST_DEFAULT = 5.0     # distance_to_way_points가 없을 때 첫 way-point 거리 가정 (m)
 
         # 상대 차량 (배틀 대비, 타임어택에는 영향 없음)
@@ -638,13 +643,13 @@ class DrivingClient(DrivingController):
         lo = free["lo"].copy()
         hi = free["hi"].copy()
         for d, lane, obs_list in self.plan_stations:
-            near = np.abs(S - d) <= self.LINE_OBS_SPAN
+            near = (S >= d - self.LINE_OBS_PRE) & (S <= d + self.LINE_OBS_POST)
             if not near.any():
                 continue
             lo[near] = np.minimum(lo[near], -lane_limit)    # 장애물 옆에서는 DP와 같은 폭까지 쓴다
             hi[near] = np.maximum(hi[near], lane_limit)
             for m, hw in obs_list:
-                need = hw + self.CAR_HALF_WIDTH + self.OBS_MARGIN
+                need = hw + self.CAR_HALF_WIDTH + self.OBS_MARGIN + self.LINE_OBS_EXTRA
                 if lane >= m:
                     lo[near] = np.maximum(lo[near], m + need)
                 else:
@@ -694,26 +699,27 @@ class DrivingClient(DrivingController):
         return steering, target, shift
 
     def line_speed(self, line):
-        """경로 곡률(5~25m 현으로 잰 3점 원)과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
+        """경로 곡률(LINE_CHORD 점 양쪽 3점 원)과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
         Qx = line["Qx"]
         Qy = line["Qy"]
         L = line["L"]
         K = len(Qx)
-        k = np.arange(max(2, self.LINE_SPEED_FROM), K - 2)
+        c = int(self.LINE_CHORD)
+        k = np.arange(max(c, self.LINE_SPEED_FROM), K - c)
         if len(k) == 0:
             return self.MAX_SPEED
-        ax = Qx[k] - Qx[k - 2]
-        ay = Qy[k] - Qy[k - 2]
-        bx = Qx[k + 2] - Qx[k]
-        by = Qy[k + 2] - Qy[k]
-        cx = Qx[k + 2] - Qx[k - 2]
-        cy = Qy[k + 2] - Qy[k - 2]
+        ax = Qx[k] - Qx[k - c]
+        ay = Qy[k] - Qy[k - c]
+        bx = Qx[k + c] - Qx[k]
+        by = Qy[k + c] - Qy[k]
+        cx = Qx[k + c] - Qx[k - c]
+        cy = Qy[k + c] - Qy[k - c]
         cross = np.abs(ax * by - ay * bx)
         den = np.hypot(ax, ay) * np.hypot(bx, by) * np.hypot(cx, cy) + 1e-6
         kap = 2.0 * cross / den
         v = np.sqrt(self.LINE_GRIP / np.maximum(kap, 1e-5))
         v = np.maximum(v, self.MIN_CORNER_SPEED / 3.6)
-        allowed = np.sqrt(v * v + 2.0 * self.BRAKE_DECEL * L[k - 2])
+        allowed = np.sqrt(v * v + 2.0 * self.BRAKE_DECEL * L[k - c])
         return float(_clamp(float(allowed.min()) * 3.6, self.MIN_CORNER_SPEED, self.MAX_SPEED))
 
     def compute_target_speed(self, speed, angles, obs_dists=()):
