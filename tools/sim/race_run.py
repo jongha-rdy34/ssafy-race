@@ -10,10 +10,12 @@
   --module  bot_python 기준 모듈 경로 (예: submission.claude.my_car)
   --label   결과 파일 이름 (runs/<label>/ 에 저장)
   --map     61 또는 71. 지정하면 settings.json을 그 맵으로 바꾼 뒤 실행 (생략하면 현재 설정 그대로)
+  --cutoff  출발 후 N초가 지나도 완주 못 하면 중단 (예: 기준 기록 + 15초). 결과는 "cutoff (N s)"
   --sim-dir 시뮬레이터 폴더 (기본: 환경변수 SSAFY_SIM_DIR, 없으면 저장소 옆의 ../Simulator)
 
 결과: 마지막 줄 "RESULT {json}" 과 runs/<label>/result.json, tick.jsonl, bot.log
-  result: complete / stuck (no progress 70s) / bot exited / timeout
+  result: complete / stuck (no progress 70s) / bot exited / timeout / cutoff
+  분석: python tools/sim/analyze.py <label> [<비교할 label>]
   lap_time_s: 첫 움직임 ~ 완주까지 벽시계 시간(약 ±1초). 시뮬레이터 화면의 공식 기록과 다를 수 있음.
 
 주의
@@ -96,6 +98,8 @@ def main():
     ap.add_argument("--module", required=True)
     ap.add_argument("--label", required=True)
     ap.add_argument("--map", choices=["61", "71"])
+    ap.add_argument("--cutoff", type=float, default=0,
+                    help="출발 후 이 초가 지나도 완주 못 하면 중단 (개발 중 느린 버전을 빨리 버릴 때. 3회 검증 때는 쓰지 말 것)")
     ap.add_argument("--sim-dir", default=os.environ.get("SSAFY_SIM_DIR",
                                                         os.path.join(os.path.dirname(REPO), "Simulator")))
     args = ap.parse_args()
@@ -174,20 +178,19 @@ def main():
             if bot.poll() is not None:
                 result = "bot exited (code %s)" % bot.returncode
                 break
+            if tstart and args.cutoff and time.time() - tstart > args.cutoff:
+                result = "cutoff (%ds)" % args.cutoff
+                break
             if tstart and time.time() - best_t > NO_PROGRESS_SEC:
                 result = "stuck (no progress %ds)" % NO_PROGRESS_SEC
                 break
             time.sleep(1.0)   # 너무 자주 물으면 시뮬레이터가 느려진다
 
         try:
-            info["sim_lap_s"] = round((sim_t1 - sim_t0) / 1e9, 1)   # 시뮬레이터 시계 기준 (렉 영향 없음)
+            # 시뮬레이터 타임스탬프 기준 랩타임. 12/20 측정에서는 벽시계 lap_time_s와 같게 나왔다
+            info["sim_lap_s"] = round((sim_t1 - sim_t0) / 1e9, 1)
         except Exception:
             pass
-        try:
-            a = c.getAlgoAdminAPI('')
-            info["admin_times"] = [a.ac_player_first_lap_time, a.ac_PlayerRaceTimes]
-        except Exception as e:
-            info["admin_times"] = "n/a: %s" % e
         info.update({"result": result, "progress": round(best_prog, 1),
                      "lap_time_s": round(time.time() - tstart, 1) if (tstart and result == "complete") else None,
                      "collision_events": collisions})
