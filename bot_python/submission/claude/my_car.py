@@ -31,6 +31,12 @@ class DrivingClient(DrivingController):
         self.HAIRPIN_OBS_DIST = 120.0   # 이 거리 안의 장애물만 본다 (m)
         self.HAIRPIN_EXIT = 50.0        # 헤어핀 구간 시작부터 이 거리 안에 장애물이 있으면 감속 (m)
         self.CORNER_GRIP = 16.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
+        self.FAST_CORNER_GRIP = 20.0    # 완만한 코너(반경 FAST_CORNER_RADIUS 이상)의 허용 횡가속도 (m/s^2)
+        self.FAST_CORNER_RADIUS = 40.0  # (claude-pc-20: 헤어핀은 steer 1.0 포화, 완만한 코너는 포화 없이 감속)
+        self.FAST_CORNER_OBS_BEFORE = 30.0  # 코너 지점 앞 이 거리 ~ 뒤 AFTER 거리 안에 장애물이 있으면 기본 grip (m)
+        self.FAST_CORNER_OBS_AFTER = 60.0   # (claude-pc-21: 모든 완만한 코너에 20을 쓰면 78.8·95.1% 장애물 충돌)
+        self.CLEAR_BRAKE_DECEL = 13.0   # 차~코너 뒤 AFTER m 안에 장애물이 없을 때 감속 계획 감속도 (m/s^2)
+                                        # (claude-pc-15: 모든 곳에 13을 쓰면 33.6·95.4% 장애물 충돌)
         self.BRAKE_DECEL = 12.0         # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크 (claude-05 로그: brake 1.0에서 실제 약 13)
                                         # (12/21 싸피 PC 기준 주행: 감속 구간 대부분이 brake 1.0으로 끝까지 밟음 -> 10은 여유가 남아 12로)
         self.SPEED_DEADBAND = 4.0       # 목표 속도와 이 정도 차이 안에서는 반 스로틀 유지
@@ -204,7 +210,15 @@ class DrivingClient(DrivingController):
 
         # 3) 속도
         obs_near = [(d, m) for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
-        target_speed = self.compute_target_speed(speed, angles, obs_near)
+        obs_all = []                    # 전방 200m 모든 장애물 (완만한 코너 grip 판단용)
+        for obs in obstacles:
+            try:
+                d, m = float(obs["dist"]), float(obs["to_middle"])
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if d > -3.0 and _finite(d) and _finite(m):
+                obs_all.append((d, m))
+        target_speed = self.compute_target_speed(speed, angles, obs_near, obs_all)
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
         target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
@@ -517,7 +531,7 @@ class DrivingClient(DrivingController):
         self.prev_moving_angle = moving_angle
         return steering
 
-    def compute_target_speed(self, speed, angles, obs_near=()):
+    def compute_target_speed(self, speed, angles, obs_near=(), obs_all=()):
         """전방 코너 곡률과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
         if len(angles) < 2:
             return self.MAX_SPEED
@@ -532,10 +546,17 @@ class DrivingClient(DrivingController):
             if turn < 1.0:
                 continue
             radius = 10.0 / math.radians(turn)
-            corner_mps = math.sqrt(self.CORNER_GRIP * radius)
-            corner_mps = max(corner_mps, self.MIN_CORNER_SPEED / 3.6)
             dist = 10.0 * (i + 1)
-            allowed = math.sqrt(corner_mps * corner_mps + 2.0 * self.BRAKE_DECEL * dist)
+            grip = self.CORNER_GRIP
+            if radius >= self.FAST_CORNER_RADIUS and not any(
+                    dist - self.FAST_CORNER_OBS_BEFORE <= d <= dist + self.FAST_CORNER_OBS_AFTER for d, m in obs_all):
+                grip = self.FAST_CORNER_GRIP
+            decel = self.BRAKE_DECEL
+            if not any(d <= dist + self.FAST_CORNER_OBS_AFTER for d, m in obs_all):
+                decel = self.CLEAR_BRAKE_DECEL
+            corner_mps = math.sqrt(grip * radius)
+            corner_mps = max(corner_mps, self.MIN_CORNER_SPEED / 3.6)
+            allowed = math.sqrt(corner_mps * corner_mps + 2.0 * decel * dist)
             if allowed < target_mps:
                 target_mps = allowed
         # 헤어핀 + 장애물: 10m 한 구간에서 크게 꺾이고(차 위치~10m 구간 포함) 근처에 장애물이 있으면
