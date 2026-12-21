@@ -23,8 +23,11 @@ class DrivingClient(DrivingController):
         self.MAX_SPEED = 200.0          # 직선 최고 목표 속도 (km/h) (150은 기어 한계 아님, claude-40에서 181km/h 확인)
                                         # (12/21: 170 -> 200. claude-pc-13: 최고 204km/h, 8~10% 직선 -0.6초, 198.5초)
         self.MIN_CORNER_SPEED = 45.0    # 아무리 급한 코너라도 이 이하로는 목표를 잡지 않음
-        self.HAIRPIN_TURN = 999.0       # 10m 한 구간에서 이 각도 넘게 꺾이면 헤어핀 (도)
-        self.HAIRPIN_GRIP = 13.0        # 장애물 근처 헤어핀 허용 횡가속도 (m/s^2)
+        self.HAIRPIN_TURN = 28.0        # 10m 한 구간에서 이 각도 넘게 꺾이면 헤어핀 (도)
+                                        # (999(끔) -> 28, 단 장애물이 출구 바깥쪽에 있을 때만: claude-pc-17-v2·19 18.5%·35.8%,
+                                        #  pc-13 98.5%에서 steer 1.0 포화로 출구 바깥으로 3~5m 밀려 45km/h 감속·이탈.
+                                        #  목표 차선 여유를 2m 더 줘도 그대로 밀림. 안쪽 장애물까지 감속한 pc-18은 200.5초)
+        self.HAIRPIN_GRIP = 20.0        # 장애물 근처 헤어핀 허용 횡가속도 (m/s^2) (13 -> 20: 감속 폭을 작게)
         self.HAIRPIN_OBS_DIST = 120.0   # 이 거리 안의 장애물만 본다 (m)
         self.HAIRPIN_EXIT = 50.0        # 헤어핀 구간 시작부터 이 거리 안에 장애물이 있으면 감속 (m)
         self.CORNER_GRIP = 16.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
@@ -200,8 +203,8 @@ class DrivingClient(DrivingController):
         steering = self.compute_steering(speed, to_middle, moving_angle, angles, target, avoid_dist)
 
         # 3) 속도
-        obs_dists = [d for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
-        target_speed = self.compute_target_speed(speed, angles, obs_dists)
+        obs_near = [(d, m) for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
+        target_speed = self.compute_target_speed(speed, angles, obs_near)
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
         target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
@@ -514,7 +517,7 @@ class DrivingClient(DrivingController):
         self.prev_moving_angle = moving_angle
         return steering
 
-    def compute_target_speed(self, speed, angles, obs_dists=()):
+    def compute_target_speed(self, speed, angles, obs_near=()):
         """전방 코너 곡률과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
         if len(angles) < 2:
             return self.MAX_SPEED
@@ -539,18 +542,22 @@ class DrivingClient(DrivingController):
         # 그 구간 반경으로 따로 감속. 출구에서 덜 돌아 장애물에 부딪히는 것을 막는다.
         # (claude-15/26/30: 23.6%·35.9%·64.9% 헤어핀 출구 장애물 충돌이 주행 간 차이의 대부분.
         #  모든 헤어핀에 적용한 claude-24는 충돌 0이지만 장애물 없는 헤어핀까지 느려져 손해)
-        if not obs_dists:
+        if not obs_near:
             return _clamp(target_mps * 3.6, self.MIN_CORNER_SPEED, self.MAX_SPEED)
         pts = [0.0] + list(angles)
         for i in range(len(pts) - 1):
-            seg = abs(_angle_diff(pts[i + 1], pts[i]))
+            seg_signed = _angle_diff(pts[i + 1], pts[i])
+            seg = abs(seg_signed)
             if seg < self.HAIRPIN_TURN:
                 continue
+            turn_sign = 1.0 if seg_signed > 0 else -1.0
             # 장애물이 그 헤어핀 안이나 출구(구간 시작 -10m ~ +HAIRPIN_EXIT m)에 있을 때만
             # (claude-45: 80m 안에 장애물만 있으면 모든 급코너를 감속해 충돌 0이지만 222초,
             #  claude-46: 감속을 빼면 23.6·64.9·68.3% 헤어핀 출구 장애물 충돌, 나머지는 211초 페이스)
             start = 10.0 * i
-            if not any(start - 10.0 <= d <= start + self.HAIRPIN_EXIT for d in obs_dists):
+            # 출구 바깥쪽(꺾이는 반대편) 장애물만: 출구에서 차가 바깥으로 밀리는 쪽
+            if not any(start - 10.0 <= d <= start + self.HAIRPIN_EXIT and m * turn_sign < 0.0
+                       for d, m in obs_near):
                 continue
             radius = 10.0 / math.radians(seg)
             corner_mps = max(math.sqrt(self.HAIRPIN_GRIP * radius), self.MIN_CORNER_SPEED / 3.6)
