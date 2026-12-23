@@ -140,6 +140,21 @@ class DrivingClient(DrivingController):
                                         # (claude-pc-10-v2·11 33.4%: 조향이 첫 구간 차선(0.8)만 보다가 6.9 장애물을 지난 뒤
                                         #  11m 앞 1.92 장애물을 위해 -1.8로 꺾어 76 -> 27~30km/h 감속. 기준 주행도 같은 감속)
 
+        # 레이싱 라인 (LJA): 앞 LINE_CLEAR_DIST m 안에 장애물이 없으면 전방 200m 중앙선에서 곡률 최소 경로를
+        #  QP로 풀어 조향·속도 기준으로 쓴다 (1221_203sec에서 가져옴. 거기서는 장애물 구간에서 손해, 코너를 넓게 도는 구간에서 이득)
+        self.LINE_ON = True
+        self.LINE_CLEAR_DIST = 80.0     # 이 거리 안에 장애물이 없을 때만 레이싱 라인 (m). 장애물을 보는 거리(OBS_RANGE_MAX)와 같게
+        self.LINE_SWITCH_PAD = 30.0     # 기존 방식으로 바뀌는 지점보다 이만큼 앞 코너부터 기존 속도 계산을 상한으로 (m). 코너 판단 창 30m
+        self.LINE_DS = 5.0              # 경로 점 간격 (m)
+        self.LINE_EDGE = 0.5            # 레이싱 라인은 lane_limit보다 이만큼 안쪽까지만 (m). pure pursuit가 안쪽을 깎는 여유
+        self.LINE_HEAD_W = 0.0          # 경로 시작 방향을 차 진행 방향에 맞추는 가중치
+        self.LINE_REG = 0.001           # 직선에서 해가 하나로 정해지도록 중앙 쪽으로 아주 약하게 당김
+        self.LINE_QP_ITERS = 30         # 경계 제약 QP(active set) 반복 상한
+        self.LINE_GRIP = 16.0           # 경로 곡률 코너 속도의 횡가속도 (m/s^2). CORNER_GRIP과 같은 값. 반경 40m 이상은 FAST_CORNER_GRIP 규칙 그대로
+        self.LINE_CHORD = 3             # 곡률은 점 k-3, k, k+3 (30m 현)의 원으로 잰다. 기준 봇의 30m 평균 꺾임과 같은 눈금
+        self.LINE_SPEED_FROM = 4        # 곡률을 보는 첫 점 (점 4 = 20m 앞 중심, 5~35m 현)
+        self.WP_FIRST_DEFAULT = 5.0     # distance_to_way_points가 없을 때 첫 way-point 거리 가정 (m)
+
         # 상대 차량 (배틀 대비, 타임어택에는 영향 없음)
         self.OPP_RANGE = 40.0           # 이 거리 안의 앞차만 장애물로 취급 (m)
         self.OPP_HALF_WIDTH = 1.25
@@ -212,15 +227,6 @@ class DrivingClient(DrivingController):
         self.prev_target = target
         target = self.lead_target(target, speed)
 
-        # 2) 조향
-        avoid_dist = None
-        for d, m, hw in blockers:
-            if d > 0.0 and abs(target - to_middle) > 0.5 and (avoid_dist is None or d < avoid_dist):
-                avoid_dist = d
-        steering = self.compute_steering(speed, to_middle, moving_angle, angles, target, avoid_dist)
-
-        # 3) 속도
-        obs_near = [(d, m) for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
         obs_all = []                    # 전방 200m 모든 장애물 (완만한 코너 grip 판단용)
         for obs in obstacles:
             try:
@@ -229,7 +235,40 @@ class DrivingClient(DrivingController):
                 continue
             if d > -3.0 and _finite(d) and _finite(m):
                 obs_all.append((d, m))
-        target_speed = self.compute_target_speed(speed, angles, obs_near, obs_all)
+
+        # 장애물 없는 구간: 레이싱 라인으로 조향·속도 (LJA). 계산에 실패하면 아래 기존 방식
+        line = None
+        if (self.LINE_ON and not blockers and len(angles) >= 4
+                and getattr(sensing_info, "moving_forward", True)
+                and not any(d < self.LINE_CLEAR_DIST for d, m in obs_all)):
+            try:
+                wp_dists = getattr(sensing_info, "distance_to_way_points", None) or []
+                line = self.plan_free_line(angles, wp_dists, to_middle, moving_angle, lane_limit)
+            except Exception:
+                line = None
+
+        if line is not None:
+            steering, target, _shift = self.steer_line(speed, moving_angle, angles, line, line, None)
+            self.prev_target = target
+            target_speed = self.line_speed(line, obs_all)
+            # 장애물이 LINE_CLEAR_DIST 안에 들어오는 지점부터는 기존 방식이 맡으므로 그 뒤 코너는 기존 속도 계산을 상한으로
+            # (LJA-b01: 라인 반경으로 빠르게 가다 전환 직후 중앙선 기준 감속이 늦어 64.8% 도로 이탈, 78.6% 장애물 충돌)
+            ahead = [d for d, m in obs_all if d > 0.0]
+            if ahead:
+                switch_at = min(ahead) - self.LINE_CLEAR_DIST - self.LINE_SWITCH_PAD
+                target_speed = min(target_speed, self.compute_target_speed(speed, angles, (), obs_all,
+                                                                           from_dist=switch_at))
+        else:
+            # 2) 조향
+            avoid_dist = None
+            for d, m, hw in blockers:
+                if d > 0.0 and abs(target - to_middle) > 0.5 and (avoid_dist is None or d < avoid_dist):
+                    avoid_dist = d
+            steering = self.compute_steering(speed, to_middle, moving_angle, angles, target, avoid_dist)
+
+            # 3) 속도
+            obs_near = [(d, m) for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
+            target_speed = self.compute_target_speed(speed, angles, obs_near, obs_all)
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
         target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
@@ -554,8 +593,209 @@ class DrivingClient(DrivingController):
         self.prev_moving_angle = moving_angle
         return steering
 
-    def compute_target_speed(self, speed, angles, obs_near=(), obs_all=()):
-        """전방 코너 곡률과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
+    # ------------------------------------------------------------------ #
+    # 레이싱 라인 (LJA, 1221_203sec/my_car.py에서 가져옴). 장애물이 없는 구간에서만 쓴다
+    # ------------------------------------------------------------------ #
+    def damp_steer(self, steering, speed, moving_angle, angles):
+        """감쇠: 진행 각도가 빠르게 변하는 중이면 그만큼 덜 꺾는다."""
+        if speed > 20.0 and self.prev_moving_angle is not None:
+            rate = _clamp(moving_angle - self.prev_moving_angle, -15.0, 15.0)
+            # 고속일수록 감쇠를 키운다 (claude-40: 170km/h에서 +-7m 진동 후 벽 충돌)
+            #  직선에서만 키움: 코너에서도 키우면 진입이 둔해져 claude-42에서 코너 구간 3초 손해
+            damp = self.PP_DAMP
+            if angles and max(abs(x) for x in angles[:6]) < self.PP_DAMP_STRAIGHT_DEG:
+                damp *= max(1.0, speed / self.PP_DAMP_REF_SPEED) ** 2
+            steering -= damp * rate
+        self.prev_moving_angle = moving_angle
+        return steering
+
+    # ------------------------------------------------------------------ #
+    # 레이싱 라인 (LJA)
+    # ------------------------------------------------------------------ #
+    def centerline(self, angles, wp_dists):
+        """도로 좌표계(x: 지금 도로 방향, y: 오른쪽, 차의 종방향 위치가 원점)의 중앙선을 LINE_DS 간격으로.
+        중앙선은 꺾은선: 첫 way-point까지 방향 0, 그다음 way-point i -> i+1 (10m)은 방향 angles[i].
+        (LJA-base-1 로그로 확인: way-point를 지나면 새 angles = 이전 angles[1:] - 이전 angles[0])
+        반환: X, Y, 법선 방향 H(rad, 구간 중점 사이 보간), 중앙선 거리 S"""
+        d0 = self.WP_FIRST_DEFAULT
+        if wp_dists:
+            first = _num(wp_dists[0], -1.0)
+            if 0.0 <= first <= 12.0:
+                d0 = first
+        heads = [0.0]
+        for a in angles:
+            step = _angle_diff(a, heads[-1])
+            if abs(step) > 100.0:          # 결승선 근처 이상값 (LJA-base-1 99.5%: [7, 12, 15, -152, 58])
+                step = 0.0
+            heads.append(heads[-1] + step)
+        lens = np.array([max(d0, 0.5)] + [10.0] * len(angles))
+        hr = np.radians(np.array(heads))
+        seg_start = np.concatenate([[0.0], np.cumsum(lens)])
+        vx = np.concatenate([[0.0], np.cumsum(lens * np.cos(hr))])
+        vy = np.concatenate([[0.0], np.cumsum(lens * np.sin(hr))])
+        S = np.arange(0.0, seg_start[-1] + 1e-6, self.LINE_DS)
+        seg = np.minimum(np.searchsorted(seg_start, S, side="right") - 1, len(lens) - 1)
+        u = S - seg_start[seg]
+        X = vx[seg] + u * np.cos(hr[seg])
+        Y = vy[seg] + u * np.sin(hr[seg])
+        H = np.interp(S, seg_start[:-1] + 0.5 * lens, hr)
+        return X, Y, H, S
+
+    def line_qp(self, X, Y, H, n0, theta0, lo, hi):
+        """경로 점마다 중앙선에서의 옆 거리 n: 이웃 점 2차 차분(≈곡률) 제곱합 최소, lo <= n <= hi, n[0] = 차 위치.
+        시작 방향은 차 진행 방향(theta0)에 맞춘다. 점 40개 남짓이라 active set으로 바로 푼다."""
+        K = len(X)
+        Nx = -np.sin(H)
+        Ny = np.cos(H)
+        m = K - 2
+        A = np.zeros((2 * m + 2, K))
+        b = np.zeros(2 * m + 2)
+        r = np.arange(m)
+        i = r + 1
+        A[r, i - 1] = Nx[i - 1]
+        A[r, i] = -2.0 * Nx[i]
+        A[r, i + 1] = Nx[i + 1]
+        b[r] = X[i - 1] - 2.0 * X[i] + X[i + 1]
+        A[m + r, i - 1] = Ny[i - 1]
+        A[m + r, i] = -2.0 * Ny[i]
+        A[m + r, i + 1] = Ny[i + 1]
+        b[m + r] = Y[i - 1] - 2.0 * Y[i] + Y[i + 1]
+        w = self.LINE_HEAD_W
+        step = math.hypot(X[1] - X[0], Y[1] - Y[0])
+        A[2 * m, 0] = -w * Nx[0]
+        A[2 * m, 1] = w * Nx[1]
+        b[2 * m] = w * (X[1] - X[0] - step * math.cos(theta0))
+        A[2 * m + 1, 0] = -w * Ny[0]
+        A[2 * m + 1, 1] = w * Ny[1]
+        b[2 * m + 1] = w * (Y[1] - Y[0] - step * math.sin(theta0))
+        Hm = A.T.dot(A) + self.LINE_REG * np.eye(K)
+        g = A.T.dot(b)
+
+        lo = lo.copy()
+        hi = hi.copy()
+        lo[0] = hi[0] = n0
+        bad = lo > hi
+        if bad.any():
+            mid = 0.5 * (lo[bad] + hi[bad])
+            lo[bad] = mid
+            hi[bad] = mid
+        state = np.zeros(K, dtype=int)         # 0 자유, -1 아래 경계, 1 위 경계, 2 고정
+        state[hi - lo < 1e-6] = 2
+        n = np.clip(np.zeros(K), lo, hi)
+        for _ in range(self.LINE_QP_ITERS):
+            n[state == -1] = lo[state == -1]
+            n[state == 1] = hi[state == 1]
+            n[state == 2] = lo[state == 2]
+            free = state == 0
+            if free.any():
+                fix = ~free
+                rhs = -(g[free] + Hm[np.ix_(free, fix)].dot(n[fix]))
+                nf = np.linalg.solve(Hm[np.ix_(free, free)], rhs)
+                fi = np.nonzero(free)[0]
+                vlo = nf < lo[free] - 1e-6
+                vhi = nf > hi[free] + 1e-6
+                if vlo.any() or vhi.any():
+                    state[fi[vlo]] = -1
+                    state[fi[vhi]] = 1
+                    continue
+                n[free] = nf
+            grad = Hm.dot(n) + g
+            rel = ((state == -1) & (grad < -1e-6)) | ((state == 1) & (grad > 1e-6))
+            if not rel.any():
+                break
+            state[rel] = 0
+        return np.clip(n, lo, hi)
+
+    def plan_free_line(self, angles, wp_dists, to_middle, moving_angle, lane_limit):
+        """장애물을 빼고 도로 폭만 제약으로 둔 레이싱 라인."""
+        X, Y, H, S = self.centerline(angles, wp_dists)
+        width = max(0.5, lane_limit - self.LINE_EDGE)
+        lo = np.full(len(S), -width)
+        hi = np.full(len(S), width)
+        theta0 = math.radians(_clamp(moving_angle, -60.0, 60.0))
+        n = self.line_qp(X, Y, H, to_middle, theta0, lo, hi)
+        return self.pack_line(X, Y, H, S, n, lo, hi, to_middle, theta0)
+
+    def pack_line(self, X, Y, H, S, n, lo, hi, n0, theta0):
+        Qx = X - np.sin(H) * n
+        Qy = Y + np.cos(H) * n
+        L = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(Qx), np.diff(Qy)))])
+        return {"X": X, "Y": Y, "H": H, "S": S, "n": n, "lo": lo, "hi": hi, "n0": n0, "theta0": theta0,
+                "Qx": Qx, "Qy": Qy, "L": L}
+
+    def steer_line(self, speed, moving_angle, angles, line, free, avoid_dist):
+        """경로 위 lookahead 점으로 pure pursuit. 반환: (steering, 그 점의 옆 거리, 장애물 때문에 라인에서 벗어난 거리).
+        옆으로 옮기는 각도 상한(asin(6/속도))은 장애물 때문에 라인에서 벗어나는 만큼에만 건다
+        (라인 자체는 곡률 최소라 부드럽다. claude-04: 상한 없이 비키면 140km/h에서 24도로 꺾여 벽까지)."""
+        speed_mps = max(0.0, speed) / 3.6
+        look = _clamp(speed_mps * self.PP_LOOK_SEC, self.PP_LOOK_MIN, self.PP_LOOK_MAX)
+        max_lateral = self.MAX_LATERAL_DEG
+        if avoid_dist is not None:
+            look_min = max(self.AVOID_LOOKAHEAD_MIN, speed_mps * self.AVOID_LOOK_MIN_SEC)
+            look = _clamp(avoid_dist * self.AVOID_LOOKAHEAD_RATIO, look_min, look)
+            max_lateral = _clamp(self.AVOID_MAX_LATERAL_DEG - (speed - 60.0) * self.AVOID_LATERAL_DROP,
+                                 self.MAX_LATERAL_DEG * 0.8, self.AVOID_MAX_LATERAL_DEG)
+        x0 = float(line["Qx"][0])
+        y0 = float(line["Qy"][0])
+        px = _interp(look, line["L"], line["Qx"])
+        py = _interp(look, line["L"], line["Qy"])
+        fx = _interp(look, free["L"], free["Qx"])
+        fy = _interp(look, free["L"], free["Qy"])
+        want = math.atan2(py - y0, px - x0)
+        base = math.atan2(fy - y0, fx - x0)
+        cap = math.radians(min(max_lateral, self.max_shift_deg(speed)))
+        want = base + _clamp(want - base, -cap, cap)
+        alpha = want - math.radians(moving_angle)
+        dist = math.hypot(px - x0, py - y0)
+        curvature = 2.0 * math.sin(alpha) / max(dist, 1.0)
+        steering = curvature * (self.PP_S0 + self.PP_SV * speed)
+        steering = self.damp_steer(steering, speed, moving_angle, angles)
+        target = _interp(look, line["L"], line["n"])
+        shift = abs(target - _interp(look, free["L"], free["n"]))
+        return steering, target, shift
+
+    def line_speed(self, line, obs_all=()):
+        """경로 곡률(LINE_CHORD 점 양쪽 3점 원)과 감속 거리로 지금 낼 수 있는 최대 속도(km/h).
+        그립·감속도는 compute_target_speed와 같은 규칙: 반경 FAST_CORNER_RADIUS 이상이고 근처에 장애물이 없으면
+        FAST_CORNER_GRIP, 아니면 LINE_GRIP. 근처에 장애물이 없으면 CLEAR_BRAKE_DECEL, 아니면 BRAKE_DECEL."""
+        Qx = line["Qx"]
+        Qy = line["Qy"]
+        L = line["L"]
+        K = len(Qx)
+        c = int(self.LINE_CHORD)
+        k = np.arange(max(c, self.LINE_SPEED_FROM), K - c)
+        if len(k) == 0:
+            return self.MAX_SPEED
+        ax = Qx[k] - Qx[k - c]
+        ay = Qy[k] - Qy[k - c]
+        bx = Qx[k + c] - Qx[k]
+        by = Qy[k + c] - Qy[k]
+        cx = Qx[k + c] - Qx[k - c]
+        cy = Qy[k + c] - Qy[k - c]
+        cross = np.abs(ax * by - ay * bx)
+        den = np.hypot(ax, ay) * np.hypot(bx, by) * np.hypot(cx, cy) + 1e-6
+        kap = 2.0 * cross / den
+        radius = 1.0 / np.maximum(kap, 1e-5)
+        at = L[k]
+        obs_d = np.array([d for d, m in obs_all], dtype=float)
+        if len(obs_d):
+            rel = obs_d[None, :] - at[:, None]
+            near_fast = ((rel >= -self.FAST_CORNER_OBS_BEFORE) & (rel <= self.FAST_CORNER_OBS_AFTER)).any(axis=1)
+            near_brake = ((rel >= -self.CLEAR_BRAKE_OBS_BEFORE) & (rel <= self.FAST_CORNER_OBS_AFTER)).any(axis=1)
+        else:
+            near_fast = np.zeros(len(k), dtype=bool)
+            near_brake = np.zeros(len(k), dtype=bool)
+        grip = np.where((radius >= self.FAST_CORNER_RADIUS) & ~near_fast, self.FAST_CORNER_GRIP, self.LINE_GRIP)
+        decel = np.where(near_brake, self.BRAKE_DECEL, self.CLEAR_BRAKE_DECEL)
+        v = np.sqrt(grip * radius)
+        v = np.maximum(v, self.MIN_CORNER_SPEED / 3.6)
+        allowed = np.sqrt(v * v + 2.0 * decel * L[k - c])
+        return float(_clamp(float(allowed.min()) * 3.6, self.MIN_CORNER_SPEED, self.MAX_SPEED))
+
+
+    def compute_target_speed(self, speed, angles, obs_near=(), obs_all=(), from_dist=0.0):
+        """전방 코너 곡률과 감속 거리로 지금 낼 수 있는 최대 속도(km/h).
+        from_dist: 이 거리보다 앞(가까운) 코너는 보지 않는다 (LJA: 레이싱 라인 모드에서 장애물 쪽 코너만 볼 때)."""
         if len(angles) < 2:
             return self.MAX_SPEED
         target_mps = self.MAX_SPEED / 3.6
@@ -563,7 +803,7 @@ class DrivingClient(DrivingController):
         for i in range(n - 1):
             j = min(i + 3, n - 1)
             span = j - i
-            if span <= 0:
+            if span <= 0 or 10.0 * (i + 1) < from_dist:
                 continue
             turn = abs(_angle_diff(angles[j], angles[i])) / span   # 10m당 꺾이는 각도
             if turn < 1.0:
@@ -708,6 +948,10 @@ def _clamp(v, lo, hi):
     if v != v:
         return 0.0
     return lo if v < lo else hi if v > hi else v
+
+
+def _interp(x, xs, ys):
+    return float(np.interp(x, xs, ys))
 
 
 def _angle_diff(a, b):
