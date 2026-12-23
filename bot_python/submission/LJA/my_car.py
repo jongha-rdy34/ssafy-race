@@ -93,11 +93,6 @@ class DrivingClient(DrivingController):
         self.PATH_REACT_SEC = 0.5       # 반응 시간 (초)
         self.PATH_BRAKE_MARGIN = 0.4    # 감속 판단용 여유 간격 (m). 차선 계획(OBS_MARGIN 1.2)보다 작게
                                         # (claude-10 35.9%: 여유 간격 안으로 0.15m 들어왔다고 39km/h까지 감속)
-        # 계획 차선에서 충분히 먼 장애물은 코너 감속에서 뺀다 (LJA). 코너에서 차가 밀리는 바깥쪽은 더 넓게 본다
-        self.FAR_OBS_CORNER = True      # 완만한 코너 grip·감속도 판단에 적용
-        self.FAR_OBS_AVOID = True       # 코너 안 장애물 65km/h 감속(CORNER_OBS_SPEED)에 적용
-        self.FAR_OBS_INSIDE = 5.0       # 장애물이 코너 안쪽일 때 필요한 중심 간격 (m)
-        self.FAR_OBS_OUTSIDE = 7.0      # 장애물이 코너 바깥쪽일 때 필요한 중심 간격 (m)
         self.CORNER_OBS_DIST = 80.0     # 이 거리 안 장애물까지 도로가 크게 꺾이면 감속 (m)
         self.CORNER_OBS_BUFFER = 10.0   # 장애물 이만큼 앞에서 CORNER_OBS_SPEED가 되도록 (m)
         self.CORNER_OBS_DECEL = 10.0    # 그 감속 계획의 감속도 (m/s^2). 일반 코너(10)보다 일찍 감속
@@ -273,10 +268,7 @@ class DrivingClient(DrivingController):
 
             # 3) 속도
             obs_near = [(d, m) for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
-            obs_corner = obs_all
-            if self.FAR_OBS_CORNER:
-                obs_corner = [(d, m) for d, m in obs_all if not self.far_from_plan(d, m, angles, to_middle)]
-            target_speed = self.compute_target_speed(speed, angles, obs_near, obs_corner)
+            target_speed = self.compute_target_speed(speed, angles, obs_near, obs_all)
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
         target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
@@ -504,25 +496,6 @@ class DrivingClient(DrivingController):
         frac = _clamp((look - max(d1, 0.0)) / (d2 - max(d1, 0.0)), 0.0, self.LEAD_MAX_FRAC)
         return target + step * frac
 
-    def far_from_plan(self, d, m, angles, to_middle):
-        """장애물이 계획 차선(과 지금 차 위치에서 그 차선으로 가는 길)에서 충분히 먼지 (LJA).
-        계획에 없는 먼 장애물은 어디로 지날지 모르므로 멀지 않은 것으로 본다."""
-        lane = None
-        for sd, sl, obs in (getattr(self, "plan", None) or []):
-            if any(abs(om - m) < 0.05 for om, hw in obs) and abs(sd - d) <= self.STATION_GAP:
-                lane = sl
-                break
-        if lane is None or not angles:
-            return False
-        turn = _angle_diff(angles[int(_clamp(d / 10.0, 0, len(angles) - 1))], 0.0)
-        for pos in (lane, to_middle):
-            gap = m - pos
-            outside = gap * turn < 0.0
-            if abs(gap) < (self.FAR_OBS_OUTSIDE if outside else self.FAR_OBS_INSIDE):
-                return False
-        # 차와 계획 차선이 장애물의 서로 다른 쪽이면 앞을 가로질러야 하므로 제외
-        return (m - lane) * (m - to_middle) > 0.0
-
     def max_shift_deg(self, speed):
         """옆으로 옮길 때 도로 대비 진행 각도 상한 (도). 횡속도가 LAT_SPEED_MAX를 넘지 않게."""
         v = max(1.0, speed / 3.6)
@@ -570,8 +543,7 @@ class DrivingClient(DrivingController):
             if upto < 1:
                 continue
             turn = max(abs(_angle_diff(angles[i], angles[0])) for i in range(upto + 1))
-            if turn > self.CORNER_OBS_TURN and not (
-                    self.FAR_OBS_AVOID and self.far_from_plan(d, m, angles, to_middle)):
+            if turn > self.CORNER_OBS_TURN:
                 allowed = math.sqrt(v_obs * v_obs + 2.0 * self.CORNER_OBS_DECEL * max(0.0, d - self.CORNER_OBS_BUFFER))
                 cap = min(cap, allowed * 3.6)
         near_turn = max([abs(a) for a in angles[:5]] or [0.0])
