@@ -69,8 +69,6 @@ class DrivingClient(DrivingController):
         self.PP_DAMP = 0.035            # 진행 각도 변화 1도/틱당 줄이는 조향
         self.PP_DAMP_REF_SPEED = 100.0  # 이 속도 위에서는 감쇠 x (속도/이값)^2
         self.PP_DAMP_STRAIGHT_DEG = 8.0 # 60m 안 도로 꺾임이 이 각도 미만인 직선에서만 (도)
-        self.WP_SHIFT_FIX = True        # 웨이포인트를 넘을 때 기준 방향이 돈 만큼 감쇠의 회전 속도에서 뺀다 (LJA)
-        self.WP_SHIFT_N = 8             # 기준이 돈 각도를 구할 때 맞춰 보는 전방 각도 개수
         self.LAT_SPEED_MAX = 6.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(6/속도)
                                         # (claude-09 9.8%: 148km/h에서 17도로 비키다 좌우로 흔들려 충돌)
 
@@ -181,7 +179,6 @@ class DrivingClient(DrivingController):
         self.commit_side = 0            # +1 오른쪽으로 통과, -1 왼쪽으로 통과
         self.last_steer = 0.0
         self.prev_moving_angle = None
-        self.prev_road_angles = None    # 직전 틱 track_forward_angles (웨이포인트 통과 판정용)
         self.heading_est = 0.0          # 마지막으로 달리던 때의 도로 대비 차 방향 (도)
         self.wrong_way_count = 0
         self.tick = 0
@@ -585,52 +582,31 @@ class DrivingClient(DrivingController):
         steering = curvature * (self.PP_S0 + self.PP_SV * speed)
 
         # 감쇠: 진행 각도가 빠르게 변하는 중이면 그만큼 덜 꺾는다
-        rate = self.yaw_rate(moving_angle, angles)
-        if speed > 20.0 and rate is not None:
-            rate = _clamp(rate, -15.0, 15.0)
+        if speed > 20.0 and self.prev_moving_angle is not None:
+            rate = _clamp(moving_angle - self.prev_moving_angle, -15.0, 15.0)
             # 고속일수록 감쇠를 키운다 (claude-40: 170km/h에서 +-7m 진동 후 벽 충돌)
             #  직선에서만 키움: 코너에서도 키우면 진입이 둔해져 claude-42에서 코너 구간 3초 손해
             damp = self.PP_DAMP
             if angles and max(abs(x) for x in angles[:6]) < self.PP_DAMP_STRAIGHT_DEG:
                 damp *= max(1.0, speed / self.PP_DAMP_REF_SPEED) ** 2
             steering -= damp * rate
+        self.prev_moving_angle = moving_angle
         return steering
 
     # ------------------------------------------------------------------ #
     # 레이싱 라인 (LJA, 1221_203sec/my_car.py에서 가져옴). 장애물이 없는 구간에서만 쓴다
     # ------------------------------------------------------------------ #
-    def yaw_rate(self, moving_angle, angles):
-        """직전 틱 대비 차가 실제로 돈 각도(도). 매 틱 한 번만 부른다.
-        moving_angle과 track_forward_angles는 지금 달리는 웨이포인트 구간 방향이 기준이라, 다음 구간으로 넘어가는 틱에
-        기준이 그 구간의 꺾인 각도만큼 돌고 moving_angle도 같이 뛴다. 전방 각도 목록을 직전 목록과 한 칸 밀어 맞춰
-        기준이 돈 각도(직전[i+1] - 이번[i]의 중앙값)를 구해 더한다.
-        (LJA-197-r2: 42.54%에서 moving_angle -14.3 -> +29.5지만 실제 회전은 -4도. 감쇠가 이를 회전으로 읽어 조향 -0.44 -> -1.0.
-         한 바퀴 웨이포인트 501번 통과 중 170번 조향 0.1 이상, 69번 0.3 이상 틀어짐. 늘 코너 안쪽으로 더 꺾음)"""
-        prev_m, prev_a = self.prev_moving_angle, self.prev_road_angles
-        self.prev_moving_angle = moving_angle
-        self.prev_road_angles = list(angles)
-        if prev_m is None:
-            return None
-        rate = _angle_diff(moving_angle, prev_m)
-        if self.WP_SHIFT_FIX and prev_a and angles and prev_a != angles:
-            n = min(len(prev_a) - 1, len(angles), self.WP_SHIFT_N)
-            if n >= 1:
-                d = sorted(_angle_diff(prev_a[i + 1], angles[i]) for i in range(n))
-                shift = d[n // 2] if n % 2 else 0.5 * (d[n // 2 - 1] + d[n // 2])
-                rate += shift
-        return rate
-
     def damp_steer(self, steering, speed, moving_angle, angles):
         """감쇠: 진행 각도가 빠르게 변하는 중이면 그만큼 덜 꺾는다."""
-        rate = self.yaw_rate(moving_angle, angles)
-        if speed > 20.0 and rate is not None:
-            rate = _clamp(rate, -15.0, 15.0)
+        if speed > 20.0 and self.prev_moving_angle is not None:
+            rate = _clamp(moving_angle - self.prev_moving_angle, -15.0, 15.0)
             # 고속일수록 감쇠를 키운다 (claude-40: 170km/h에서 +-7m 진동 후 벽 충돌)
             #  직선에서만 키움: 코너에서도 키우면 진입이 둔해져 claude-42에서 코너 구간 3초 손해
             damp = self.PP_DAMP
             if angles and max(abs(x) for x in angles[:6]) < self.PP_DAMP_STRAIGHT_DEG:
                 damp *= max(1.0, speed / self.PP_DAMP_REF_SPEED) ** 2
             steering -= damp * rate
+        self.prev_moving_angle = moving_angle
         return steering
 
     # ------------------------------------------------------------------ #
