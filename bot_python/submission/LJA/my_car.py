@@ -125,13 +125,6 @@ class DrivingClient(DrivingController):
                                         # (LJA-02 18.6%·64.9%: 앞뒤 5m만 제약하니 차가 라인보다 1~3m 늦게 따라와 장애물에 닿음)
         self.LINE_OBS_POST = 5.0        # 장애물 이만큼 뒤까지 제약 (m)
         self.LINE_OBS_EXTRA = 0.3       # 라인 제약에서 장애물 여유 간격에 더하는 값 (m). 추종 오차 여유
-        # Stanley 계열 조향 (LJA): 곡률 = 라인 곡률(앞당겨 봄) + 진행 방향 오차 / (속도 x 시간)
-        #  pure pursuit는 21m 현의 평균 곡률로 돌아 코너 들어갈 때 안쪽을 1~3m 깎았다 (LJA-03 64.6·96.9%: 장애물 진로에 걸려 급제동)
-        #  원래 Stanley(방향 오차 이득 1)는 시정수가 축거/속도 = 0.13초라 9Hz 제어에서 진동 -> 방향 오차는 시간 상수로.
-        #  옆 거리 오차 항은 없다: 라인을 매 틱 차 위치에서 다시 풀어 0이고, 다시 푸는 것 자체가 복귀 역할
-        self.STANLEY_ON = True
-        self.STANLEY_FF_SEC = 0.3       # 라인 곡률을 이 시간만큼 앞에서 본다 (제어 주기 + 조향 지연)
-        self.STANLEY_HEAD_SEC = 0.5     # 진행 방향 오차를 이 시간에 걸쳐 없앤다 (pure pursuit 1초 lookahead와 같은 세기)
         self.WP_FIRST_DEFAULT = 5.0     # distance_to_way_points가 없을 때 첫 way-point 거리 가정 (m)
 
         # 상대 차량 (배틀 대비, 타임어택에는 영향 없음)
@@ -700,44 +693,10 @@ class DrivingClient(DrivingController):
         dist = math.hypot(px - x0, py - y0)
         curvature = 2.0 * math.sin(alpha) / max(dist, 1.0)
         steering = curvature * (self.PP_S0 + self.PP_SV * speed)
-        if self.STANLEY_ON:
-            steering = self.steer_stanley(speed, moving_angle, line, free, max_lateral)
         steering = self.damp_steer(steering, speed, moving_angle, angles)
         target = _interp(look, line["L"], line["n"])
         shift = abs(target - _interp(look, free["L"], free["n"]))
         return steering, target, shift
-
-    def line_heading(self, line, s0, s1):
-        """경로 위 호 길이 s0 점에서 s1 점으로 가는 방향 (rad, 차가 있는 도로 방향 기준, + 오른쪽)."""
-        L = line["L"]
-        x0 = _interp(s0, L, line["Qx"])
-        y0 = _interp(s0, L, line["Qy"])
-        x1 = _interp(s1, L, line["Qx"])
-        y1 = _interp(s1, L, line["Qy"])
-        return math.atan2(y1 - y0, x1 - x0)
-
-    def line_tangent0(self, line):
-        """차 위치(경로 시작)에서 경로 접선 방향. 0~5m, 5~10m 현 방향으로 외삽."""
-        h = self.LINE_DS
-        a1 = self.line_heading(line, 0.0, h)
-        a2 = self.line_heading(line, h, 2.0 * h)
-        return a1 - 0.5 * _wrap(a2 - a1)
-
-    def steer_stanley(self, speed, moving_angle, line, free, max_lateral):
-        """Stanley 계열: 곡률 = 라인 곡률(STANLEY_FF_SEC 앞) + 접선 방향 오차 / (속도 x STANLEY_HEAD_SEC).
-        장애물 때문에 라인이 자유 라인에서 꺾이는 각도는 pure pursuit와 같은 상한(asin(6/속도))."""
-        h = self.LINE_DS
-        v = max(1.0, speed / 3.6)
-        tan_line = self.line_tangent0(line)
-        tan_free = self.line_tangent0(free)
-        cap = math.radians(min(max_lateral, self.max_shift_deg(speed)))
-        tan_line = tan_free + _clamp(_wrap(tan_line - tan_free), -cap, cap)
-        psi_e = _wrap(tan_line - math.radians(moving_angle))
-        s_hi = max(h, float(line["L"][-1]) - h)
-        s_ff = _clamp(v * self.STANLEY_FF_SEC, h, s_hi)
-        k_ff = _wrap(self.line_heading(line, s_ff, s_ff + h) - self.line_heading(line, s_ff - h, s_ff)) / h
-        curvature = k_ff + psi_e / (v * self.STANLEY_HEAD_SEC)
-        return curvature * (self.PP_S0 + self.PP_SV * speed)
 
     def line_speed(self, line):
         """경로 곡률(LINE_CHORD 점 양쪽 3점 원)과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
@@ -910,11 +869,6 @@ def _clamp(v, lo, hi):
 
 def _interp(x, xs, ys):
     return float(np.interp(x, xs, ys))
-
-
-def _wrap(r):
-    """각도(rad)를 -pi~pi로."""
-    return math.atan2(math.sin(r), math.cos(r))
 
 
 def _angle_diff(a, b):
