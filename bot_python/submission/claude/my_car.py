@@ -20,13 +20,24 @@ class DrivingClient(DrivingController):
 
         # ---------------- 튜닝 상수 (KJH ver) ---------------- #
         # 속도
-        self.MAX_SPEED = 170.0          # 직선 최고 목표 속도 (km/h) (150은 기어 한계 아님, claude-40에서 181km/h 확인)
+        self.MAX_SPEED = 200.0          # 직선 최고 목표 속도 (km/h) (150은 기어 한계 아님, claude-40에서 181km/h 확인)
+                                        # (12/21: 170 -> 200. claude-pc-13: 최고 204km/h, 8~10% 직선 -0.6초, 198.5초)
         self.MIN_CORNER_SPEED = 45.0    # 아무리 급한 코너라도 이 이하로는 목표를 잡지 않음
-        self.HAIRPIN_TURN = 999.0       # 10m 한 구간에서 이 각도 넘게 꺾이면 헤어핀 (도)
-        self.HAIRPIN_GRIP = 13.0        # 장애물 근처 헤어핀 허용 횡가속도 (m/s^2)
+        self.HAIRPIN_TURN = 28.0        # 10m 한 구간에서 이 각도 넘게 꺾이면 헤어핀 (도)
+                                        # (999(끔) -> 28, 단 장애물이 출구 바깥쪽에 있을 때만: claude-pc-17-v2·19 18.5%·35.8%,
+                                        #  pc-13 98.5%에서 steer 1.0 포화로 출구 바깥으로 3~5m 밀려 45km/h 감속·이탈.
+                                        #  목표 차선 여유를 2m 더 줘도 그대로 밀림. 안쪽 장애물까지 감속한 pc-18은 200.5초)
+        self.HAIRPIN_GRIP = 20.0        # 장애물 근처 헤어핀 허용 횡가속도 (m/s^2) (13 -> 20: 감속 폭을 작게)
         self.HAIRPIN_OBS_DIST = 120.0   # 이 거리 안의 장애물만 본다 (m)
         self.HAIRPIN_EXIT = 50.0        # 헤어핀 구간 시작부터 이 거리 안에 장애물이 있으면 감속 (m)
         self.CORNER_GRIP = 16.0         # 코너 허용 횡가속도 (m/s^2). 클수록 코너를 빨리 돈다
+        self.FAST_CORNER_GRIP = 24.0    # 완만한 코너(반경 FAST_CORNER_RADIUS 이상)의 허용 횡가속도 (m/s^2)
+        self.FAST_CORNER_RADIUS = 40.0  # (claude-pc-20: 헤어핀은 steer 1.0 포화, 완만한 코너는 포화 없이 감속)
+        self.FAST_CORNER_OBS_BEFORE = 30.0  # 코너 지점 앞 이 거리 ~ 뒤 AFTER 거리 안에 장애물이 있으면 기본 grip (m)
+        self.FAST_CORNER_OBS_AFTER = 60.0   # (claude-pc-21: 모든 완만한 코너에 20을 쓰면 78.8·95.1% 장애물 충돌)
+        self.CLEAR_BRAKE_DECEL = 15.0   # 차~코너 뒤 AFTER m 안에 장애물이 없을 때 감속 계획 감속도 (m/s^2)
+                                        # (claude-pc-15: 모든 곳에 13을 쓰면 33.6·95.4% 장애물 충돌)
+        self.CLEAR_BRAKE_OBS_BEFORE = 40.0  # 코너보다 이보다 더 앞에 있는 장애물은 무시 (m)
         self.BRAKE_DECEL = 12.0         # 감속 계획에 쓰는 감속도 (m/s^2). 작을수록 일찍 브레이크 (claude-05 로그: brake 1.0에서 실제 약 13)
                                         # (12/21 싸피 PC 기준 주행: 감속 구간 대부분이 brake 1.0으로 끝까지 밟음 -> 10은 여유가 남아 12로)
         self.SPEED_DEADBAND = 4.0       # 목표 속도와 이 정도 차이 안에서는 반 스로틀 유지
@@ -87,7 +98,9 @@ class DrivingClient(DrivingController):
         self.CORNER_OBS_DECEL = 10.0    # 그 감속 계획의 감속도 (m/s^2). 일반 코너(10)보다 일찍 감속
                                         # (claude-34 64.9%: 108km/h로 진입, 감속이 계획보다 15km/h 늦어 바깥 장애물 충돌)
         self.CORNER_OBS_TURN = 20.0     # '크게 꺾임' 기준 (도) (claude-14 60.5%: 23도 꺾인 코너 안 장애물을 138km/h로 진입)
-        self.CORNER_OBS_SPEED = 55.0    # 그때 목표 속도 상한 (km/h)
+        self.CORNER_OBS_SPEED = 65.0    # 그때 목표 속도 상한 (km/h)
+                                        # (55 -> 65 재시도: claude-pc-04는 60~80%에서 1초 얻고 33.6% 충돌. 33%는 lead_target으로 해결.
+                                        #  claude-pc-12 61.0%: 코너 안 -4.2 장애물 앞에서 89 -> 48km/h)
         self.BIG_SHIFT = 4.0            # 목표 차선까지 이 이상 비켜야 하면 감속 (m)
         self.BIG_SHIFT_TURN_DEG = 15.0  # 단, 50m 안에서 도로가 이 각도 이상 꺾일 때(코너 근처)만 (도)
                                         # (claude-pc-02-v2 15.3·16.6%: 직선 지그재그에서 59m·55m 앞 장애물을 4.4·4.9m 비키려다
@@ -111,6 +124,18 @@ class DrivingClient(DrivingController):
         self.INSIDE_TURN_DEG = 50.0     # 장애물 직전에 이만큼 꺾이는 급코너면 (도)
         self.INSIDE_TURN_SPAN = 40.0    # 장애물 직전 이 거리 동안의 꺾임을 본다 (m)
         self.INSIDE_PASS_COST = 40.0    # 그 코너 안쪽으로 장애물을 지나가는 비용
+        self.EXIT_OBS_MARGIN = 1.0      # 그런 급코너 직후 장애물은 여유 간격을 이만큼 더 (m)
+                                        # (claude-pc-16 35.9%: 88도 헤어핀 출구에서 목표 1.8(여유 약 1m)보다 2.2m 더 밀려
+                                        #  -2.6 장애물 앞 66 -> 40km/h. 같은 곳 Cylinder59_25 충돌이 pc-07·10에서 반복)
+        self.SIDE_KEEP_COST = 3.0       # 지금 차가 있는 쪽의 반대편으로 장애물을 지나가는 비용
+        self.SIDE_KEEP_DIST = 60.0      # 이 거리 안 장애물에만 (m)
+                                        # (claude-pc-26-v2 65.5%: 차 -5.0, 장애물 -4.08 왼쪽 통과(-8.25)와 오른쪽(0.25) 비용이 비슷해
+                                        #  37m 앞에서 오른쪽으로 뒤집혀 장애물 앞을 가로지르며 90 -> 68km/h, 0.7초 손실)
+        self.PLAN_FLIP_COST = 8.0       # 계획에서 정한 장애물 통과 방향(좌/우)을 바꾸는 비용
+        self.PLAN_FLIP_DIST = 45.0      # 이 거리 안 장애물에서 정한 방향만 기억하고 적용 (m)
+                                        # (claude-pc-28-v2 65.4%: 차가 -4.33으로 -4.08 장애물과 일직선일 때 43m 앞에서 왼쪽(-8.25)
+                                        #  계획이 오른쪽(0.25)으로 뒤집혀 90 -> 64km/h, 1초 손실. 60m로 둔 pc-29는 80% 먼 거리에서
+                                        #  정한 바깥(8.25) 통과를 고집해 벽 접촉)
         self.LEAD_MAX_FRAC = 1.0        # 다음 구간 차선을 미리 따라가는 최대 비율
                                         # (claude-pc-10-v2·11 33.4%: 조향이 첫 구간 차선(0.8)만 보다가 6.9 장애물을 지난 뒤
                                         #  11m 앞 1.92 장애물을 위해 -1.8로 꺾어 76 -> 27~30km/h 감속. 기준 주행도 같은 감속)
@@ -145,6 +170,7 @@ class DrivingClient(DrivingController):
         self.cur_speed = 0.0
         self.inside_obs = {}            # 바깥 통과로 정한 장애물 {to_middle: 코너 방향}
         self.plan = []                  # 차선 계획 [(구간 거리, 차선, 장애물 목록)]
+        self.plan_side = {}             # 계획에서 정한 장애물 통과 방향 {to_middle: +1 오른쪽 / -1 왼쪽}
 
         #
         # Editing area ends
@@ -194,8 +220,16 @@ class DrivingClient(DrivingController):
         steering = self.compute_steering(speed, to_middle, moving_angle, angles, target, avoid_dist)
 
         # 3) 속도
-        obs_dists = [d for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
-        target_speed = self.compute_target_speed(speed, angles, obs_dists)
+        obs_near = [(d, m) for d, m, hw in blockers if 0.0 < d < self.HAIRPIN_OBS_DIST]
+        obs_all = []                    # 전방 200m 모든 장애물 (완만한 코너 grip 판단용)
+        for obs in obstacles:
+            try:
+                d, m = float(obs["dist"]), float(obs["to_middle"])
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if d > -3.0 and _finite(d) and _finite(m):
+                obs_all.append((d, m))
+        target_speed = self.compute_target_speed(speed, angles, obs_near, obs_all)
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
         target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
@@ -281,6 +315,7 @@ class DrivingClient(DrivingController):
          14m 앞 장애물 앞을 가로질러 충돌, 약 12초 손실 -> 구간별로 따로 피하도록 변경)"""
         self.plan = []
         if not blockers:
+            self.plan_side = {}
             self.commit_m = None
             self.commit_side = 0
             self.inside_obs = {}
@@ -332,6 +367,11 @@ class DrivingClient(DrivingController):
             hit = np.zeros(n, dtype=bool)
             turn = turn_before(d)
             for m, hw in obs_list:
+                if 0.0 < d < self.SIDE_KEEP_DIST and abs(to_middle - m) > 0.3:
+                    cost = cost + np.where((lanes - m) * (to_middle - m) < 0, self.SIDE_KEEP_COST, 0.0)
+                plan_side = self.plan_side.get(round(m, 1), 0.0)
+                if plan_side != 0.0 and 0.0 < d < self.PLAN_FLIP_DIST:
+                    cost = cost + np.where((lanes - m) * plan_side < 0, self.PLAN_FLIP_COST, 0.0)
                 # 급코너 직후 장애물은 바깥쪽으로 통과: 안쪽으로 지나가면 출구에서 차가 바깥으로 밀려
                 # 장애물에 닿음 (claude-46/49: 23.6·64.9·68.3% 세 번 모두 안쪽 통과 중 충돌)
                 # 한 번 판정한 장애물은 지나갈 때까지 유지 (코너에 들어서면 남은 꺾임이 줄어 판정이 풀려
@@ -341,9 +381,11 @@ class DrivingClient(DrivingController):
                 if abs(turn) >= self.INSIDE_TURN_DEG:
                     self.inside_obs[key] = 1.0 if turn > 0 else -1.0
                 side = self.inside_obs.get(key, 0.0)
+                extra = 0.0
                 if side != 0.0:
                     cost = cost + np.where((lanes - m) * side > 0, self.INSIDE_PASS_COST, 0.0)
-                gap = np.abs(lanes - m) - (hw + clearance_extra)
+                    extra = self.EXIT_OBS_MARGIN
+                gap = np.abs(lanes - m) - (hw + clearance_extra + extra)
                 over = gap < 0.0
                 hit |= over
                 cost = cost + np.where(over, self.BLOCK_COST - self.BLOCK_COST_PER_M * gap, 0.0)
@@ -382,6 +424,12 @@ class DrivingClient(DrivingController):
             path.insert(0, float(lanes[j]))
         best = float(lanes[j])
         self.plan = [(stations[k][0], path[k], stations[k][1]) for k in range(len(path))]
+        sides = {}
+        for k in range(len(path)):
+            if 0.0 < stations[k][0] < self.PLAN_FLIP_DIST:
+                for m, hw in stations[k][1]:
+                    sides[round(m, 1)] = 1.0 if path[k] > m else -1.0
+        self.plan_side = sides
 
         if first_d < self.CROSS_DIST:
             self.commit_m = nearest_m
@@ -506,7 +554,7 @@ class DrivingClient(DrivingController):
         self.prev_moving_angle = moving_angle
         return steering
 
-    def compute_target_speed(self, speed, angles, obs_dists=()):
+    def compute_target_speed(self, speed, angles, obs_near=(), obs_all=()):
         """전방 코너 곡률과 감속 거리로 지금 낼 수 있는 최대 속도(km/h)."""
         if len(angles) < 2:
             return self.MAX_SPEED
@@ -521,28 +569,39 @@ class DrivingClient(DrivingController):
             if turn < 1.0:
                 continue
             radius = 10.0 / math.radians(turn)
-            corner_mps = math.sqrt(self.CORNER_GRIP * radius)
-            corner_mps = max(corner_mps, self.MIN_CORNER_SPEED / 3.6)
             dist = 10.0 * (i + 1)
-            allowed = math.sqrt(corner_mps * corner_mps + 2.0 * self.BRAKE_DECEL * dist)
+            grip = self.CORNER_GRIP
+            if radius >= self.FAST_CORNER_RADIUS and not any(
+                    dist - self.FAST_CORNER_OBS_BEFORE <= d <= dist + self.FAST_CORNER_OBS_AFTER for d, m in obs_all):
+                grip = self.FAST_CORNER_GRIP
+            decel = self.BRAKE_DECEL
+            if not any(dist - self.CLEAR_BRAKE_OBS_BEFORE <= d <= dist + self.FAST_CORNER_OBS_AFTER for d, m in obs_all):
+                decel = self.CLEAR_BRAKE_DECEL
+            corner_mps = math.sqrt(grip * radius)
+            corner_mps = max(corner_mps, self.MIN_CORNER_SPEED / 3.6)
+            allowed = math.sqrt(corner_mps * corner_mps + 2.0 * decel * dist)
             if allowed < target_mps:
                 target_mps = allowed
         # 헤어핀 + 장애물: 10m 한 구간에서 크게 꺾이고(차 위치~10m 구간 포함) 근처에 장애물이 있으면
         # 그 구간 반경으로 따로 감속. 출구에서 덜 돌아 장애물에 부딪히는 것을 막는다.
         # (claude-15/26/30: 23.6%·35.9%·64.9% 헤어핀 출구 장애물 충돌이 주행 간 차이의 대부분.
         #  모든 헤어핀에 적용한 claude-24는 충돌 0이지만 장애물 없는 헤어핀까지 느려져 손해)
-        if not obs_dists:
+        if not obs_near:
             return _clamp(target_mps * 3.6, self.MIN_CORNER_SPEED, self.MAX_SPEED)
         pts = [0.0] + list(angles)
         for i in range(len(pts) - 1):
-            seg = abs(_angle_diff(pts[i + 1], pts[i]))
+            seg_signed = _angle_diff(pts[i + 1], pts[i])
+            seg = abs(seg_signed)
             if seg < self.HAIRPIN_TURN:
                 continue
+            turn_sign = 1.0 if seg_signed > 0 else -1.0
             # 장애물이 그 헤어핀 안이나 출구(구간 시작 -10m ~ +HAIRPIN_EXIT m)에 있을 때만
             # (claude-45: 80m 안에 장애물만 있으면 모든 급코너를 감속해 충돌 0이지만 222초,
             #  claude-46: 감속을 빼면 23.6·64.9·68.3% 헤어핀 출구 장애물 충돌, 나머지는 211초 페이스)
             start = 10.0 * i
-            if not any(start - 10.0 <= d <= start + self.HAIRPIN_EXIT for d in obs_dists):
+            # 출구 바깥쪽(꺾이는 반대편) 장애물만: 출구에서 차가 바깥으로 밀리는 쪽
+            if not any(start - 10.0 <= d <= start + self.HAIRPIN_EXIT and m * turn_sign < 0.0
+                       for d, m in obs_near):
                 continue
             radius = 10.0 / math.radians(seg)
             corner_mps = max(math.sqrt(self.HAIRPIN_GRIP * radius), self.MIN_CORNER_SPEED / 3.6)
