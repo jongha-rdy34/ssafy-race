@@ -72,6 +72,20 @@ class DrivingClient(DrivingController):
         self.LAT_SPEED_MAX = 6.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(이 값/속도)
                                         # (claude-09 9.8%: 148km/h에서 17도로 비키다 좌우로 흔들려 충돌)
 
+        # 조향 지연 보상 (LJA): 지금 준 조향은 약 2틱 뒤부터 천천히 듣는다. 그때의 차 위치·방향을 예측해 거기서 조향을 정한다
+        #  (LJA-b09 29.3%: 170km/h 완만한 우코너에서 조향이 늦어 1초 동안 2.8m 밀려 장애물 충돌)
+        #  차 반응 모델은 주행 로그에서 맞춤: 4틱(0.44초) 뒤 진행 방향 예측 오차 0.6~1.7도 (맞출 때 안 쓴 로그 기준)
+        self.LAG_ON = True
+        self.LAG_TICKS = 2              # 예측하는 틱 수
+        self.LAG_DAMP = 1.0             # 예측을 쓸 때 기존 감쇠(PP_DAMP)에 곱하는 비율
+        self.LAG_V0 = 60.0              # 이 속도부터 예측을 섞기 시작해 (km/h)
+        self.LAG_V1 = 100.0             # 이 속도에서 전부 적용
+        self.LAG_V = [75.0, 105.0, 135.0, 162.0]        # 반응 모델의 속도 (km/h)
+        self.LAG_RHO = [0.65, 0.70, 0.75, 0.85]         # 틱마다 남는 회전 속도 비율
+        self.LAG_RATE = [10.0, 11.0, 12.0, 17.0]        # 조향 1.0을 유지할 때 회전 속도 (도/틱)
+        self.LAG_ACC = 21.0             # 타이어가 버티는 횡가속도 (m/s^2)
+        self.LAG_DT = 0.11              # 제어 주기 (초)
+
         # 주행 라인
         self.EDGE_MARGIN = 4.0          # 도로 가장자리(페널티 경계)에서 이만큼 안쪽까지만 사용 (m). 2.5는 가드레일 접촉
         self.CORNER_LINE_GAIN = 0.06    # 코너 각도 1도당 안쪽으로 붙는 거리 (m)
@@ -207,6 +221,8 @@ class DrivingClient(DrivingController):
         self.commit_m = None            # 통과 방향을 정한 장애물의 to_middle
         self.commit_side = 0            # +1 오른쪽으로 통과, -1 왼쪽으로 통과
         self.last_steer = 0.0
+        self.steer_hist = [0.0, 0.0]    # 아직 듣지 않은 조향 [2틱 전, 1틱 전]
+        self.yaw_rate = 0.0             # 반응 모델의 회전 속도 (도/틱)
         self.gate_used = False          # 이번 틱에 장애물 통과 라인을 썼는지
         self.prev_moving_angle = None
         self.heading_est = 0.0          # 마지막으로 달리던 때의 도로 대비 차 방향 (도)
@@ -347,6 +363,8 @@ class DrivingClient(DrivingController):
                                                   to_middle, moving_angle)
 
         self.last_steer = steering
+        self.yaw_rate = self.next_rate(self.yaw_rate, self.steer_hist[0], speed)
+        self.steer_hist = [self.steer_hist[1], _clamp(steering, -1.0, 1.0)]
 
         car_controls.steering = _clamp(steering, -1.0, 1.0)
         car_controls.throttle = _clamp(throttle, -1.0, 1.0)
@@ -658,18 +676,20 @@ class DrivingClient(DrivingController):
             max_lateral = _clamp(self.AVOID_MAX_LATERAL_DEG - (speed - 60.0) * self.AVOID_LATERAL_DROP,
                                  self.MAX_LATERAL_DEG * 0.8, self.AVOID_MAX_LATERAL_DEG)
 
-        tx, ty, th = _path_point(angles, look)
+        dx, dy0, head = self.predict_pose(speed, moving_angle)
+        sx, sy = dx, to_middle + dy0                    # 조향이 들을 때의 차 위치
+        tx, ty, th = _path_point(angles, look + math.hypot(dx, dy0))
         nx, ny = -math.sin(th), math.cos(th)            # 오른쪽 법선
         # 지금 차선 그대로 가는 점(도로 따라가기)과 목표 차선 점의 방향 차이 = 옆으로 옮기는 각도
-        keep = math.atan2(ty + ny * to_middle - to_middle, tx + nx * to_middle)
-        px = tx + nx * target
+        keep = math.atan2(ty + ny * to_middle - sy, tx + nx * to_middle - sx)
+        px = tx + nx * target - sx
         py = ty + ny * target
-        dy = py - to_middle
+        dy = py - sy
         want = math.atan2(dy, px)
         # 옆으로 옮기는 각도는 예전 조향과 같은 상한 (claude-04: 상한이 없어 140km/h에서 24도로 꺾여 반대편 벽까지)
         cap = math.radians(min(max_lateral, shift_cap))
         want = keep + _clamp(want - keep, -cap, cap)
-        alpha = want - math.radians(moving_angle)
+        alpha = want - math.radians(head)
         dist = math.hypot(px, dy)
         curvature = 2.0 * math.sin(alpha) / max(dist, 1.0)
         steering = curvature * (self.PP_S0 + self.PP_SV * speed)
@@ -682,6 +702,8 @@ class DrivingClient(DrivingController):
             damp = self.PP_DAMP
             if angles and max(abs(x) for x in angles[:6]) < self.PP_DAMP_STRAIGHT_DEG:
                 damp *= max(1.0, speed / self.PP_DAMP_REF_SPEED) ** 2
+            if self.LAG_ON and speed > self.LAG_V1:
+                damp *= self.LAG_DAMP
             steering -= damp * rate
         self.prev_moving_angle = moving_angle
         return steering
@@ -689,6 +711,29 @@ class DrivingClient(DrivingController):
     # ------------------------------------------------------------------ #
     # 레이싱 라인 (LJA, 1221_203sec/my_car.py에서 가져옴). 장애물이 없는 구간에서만 쓴다
     # ------------------------------------------------------------------ #
+    def next_rate(self, rate, steer, speed):
+        """반응 모델 한 틱: 회전 속도(도/틱)."""
+        mps = max(speed, 10.0) / 3.6
+        top = math.degrees(self.LAG_ACC / mps * self.LAG_DT)
+        want = _clamp(steer * _interp(speed, self.LAG_V, self.LAG_RATE), -top, top)
+        rho = _interp(speed, self.LAG_V, self.LAG_RHO)
+        return rho * rate + (1.0 - rho) * want
+
+    def predict_pose(self, speed, moving_angle):
+        """LAG_TICKS 뒤 차의 (앞으로 간 거리, 옆으로 간 거리, 진행 각도). 지금 도로 방향이 x축."""
+        w = _clamp((speed - self.LAG_V0) / max(1.0, self.LAG_V1 - self.LAG_V0), 0.0, 1.0)
+        if not self.LAG_ON or w <= 0.0:
+            return 0.0, 0.0, moving_angle
+        step = speed / 3.6 * self.LAG_DT * w
+        x = y = 0.0
+        ang, rate = moving_angle, self.yaw_rate
+        for k in range(int(self.LAG_TICKS)):
+            rate = self.next_rate(rate, self.steer_hist[min(k, 1)], speed)
+            x += step * math.cos(math.radians(ang + 0.5 * rate * w))
+            y += step * math.sin(math.radians(ang + 0.5 * rate * w))
+            ang += rate * w
+        return x, y, ang
+
     def damp_steer(self, steering, speed, moving_angle, angles):
         """감쇠: 진행 각도가 빠르게 변하는 중이면 그만큼 덜 꺾는다."""
         if speed > 20.0 and self.prev_moving_angle is not None:
@@ -698,6 +743,8 @@ class DrivingClient(DrivingController):
             damp = self.PP_DAMP
             if angles and max(abs(x) for x in angles[:6]) < self.PP_DAMP_STRAIGHT_DEG:
                 damp *= max(1.0, speed / self.PP_DAMP_REF_SPEED) ** 2
+            if self.LAG_ON and speed > self.LAG_V1:
+                damp *= self.LAG_DAMP
             steering -= damp * rate
         self.prev_moving_angle = moving_angle
         return steering
@@ -877,8 +924,10 @@ class DrivingClient(DrivingController):
             look = _clamp(avoid_dist * self.AVOID_LOOKAHEAD_RATIO, look_min, look)
             max_lateral = _clamp(self.AVOID_MAX_LATERAL_DEG - (speed - 60.0) * self.AVOID_LATERAL_DROP,
                                  self.MAX_LATERAL_DEG * 0.8, self.AVOID_MAX_LATERAL_DEG)
-        x0 = float(line["Qx"][0])
-        y0 = float(line["Qy"][0])
+        dx, dy0, head = self.predict_pose(speed, moving_angle)
+        x0 = float(line["Qx"][0]) + dx
+        y0 = float(line["Qy"][0]) + dy0
+        look += math.hypot(dx, dy0)
         px = _interp(look, line["L"], line["Qx"])
         py = _interp(look, line["L"], line["Qy"])
         fx = _interp(look, free["L"], free["Qx"])
@@ -887,7 +936,7 @@ class DrivingClient(DrivingController):
         base = math.atan2(fy - y0, fx - x0)
         cap = math.radians(min(max_lateral, self.max_shift_deg(speed)))
         want = base + _clamp(want - base, -cap, cap)
-        alpha = want - math.radians(moving_angle)
+        alpha = want - math.radians(head)
         dist = math.hypot(px - x0, py - y0)
         curvature = 2.0 * math.sin(alpha) / max(dist, 1.0)
         scale = self.PP_S0 + self.PP_SV * speed
