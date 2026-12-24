@@ -170,6 +170,7 @@ class DrivingClient(DrivingController):
         self.SOFT_TURN_DEG = 38.0       # 장애물 직전 40m 꺾임이 이 각도 이상이면 코너 바깥쪽 통과를 조금 선호 (도, LJA)
         self.SOFT_INSIDE_COST = 8.0     # 그때 안쪽 통과에 더하는 비용
         self.SOFT_CLEAR = 1.5           # 단, 차가 이미 장애물보다 이만큼 안쪽에 있으면 적용하지 않음 (m)
+        self.SOFT_DIST = 50.0           # 이 거리 안에서만 적용 (m). 멀리서부터 적용하면 78%의 검증된 길(안쪽 4회 무충돌)까지 바뀐다
                                         # (LJA-b10 94.8%: 매번 반반으로 갈림. 바깥 통과 3회 무충돌, 안쪽 통과 1회 충돌)
         self.LEAD_MAX_FRAC = 1.0        # 다음 구간 차선을 미리 따라가는 최대 비율
                                         # (claude-pc-10-v2·11 33.4%: 조향이 첫 구간 차선(0.8)만 보다가 6.9 장애물을 지난 뒤
@@ -502,7 +503,7 @@ class DrivingClient(DrivingController):
                 if side != 0.0:
                     cost = cost + np.where((lanes - m) * side > 0, self.INSIDE_PASS_COST, 0.0)
                     extra = self.EXIT_OBS_MARGIN
-                elif abs(turn) >= self.SOFT_TURN_DEG:
+                elif d < self.SOFT_DIST and abs(turn) >= self.SOFT_TURN_DEG:
                     sgn = 1.0 if turn > 0 else -1.0
                     if (to_middle - m) * sgn < self.SOFT_CLEAR:
                         cost = cost + np.where((lanes - m) * sgn > 0, self.SOFT_INSIDE_COST, 0.0)
