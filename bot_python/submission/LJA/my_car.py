@@ -165,6 +165,12 @@ class DrivingClient(DrivingController):
                                         # (claude-pc-28-v2 65.4%: 차가 -4.33으로 -4.08 장애물과 일직선일 때 43m 앞에서 왼쪽(-8.25)
                                         #  계획이 오른쪽(0.25)으로 뒤집혀 90 -> 64km/h, 1초 손실. 60m로 둔 pc-29는 80% 먼 거리에서
                                         #  정한 바깥(8.25) 통과를 고집해 벽 접촉)
+        self.COMMIT_SEC = 1.8           # 고속에서는 가장 가까운 장애물의 통과 방향을 속도(m/s) x 이 시간 거리부터 고정 (LJA)
+                                        # (LJA-b10-v1 17.5%: 136km/h, 53m 앞에서 왼쪽 -> 오른쪽으로 뒤집혀 장애물 앞을 가로지르다 충돌)
+        self.SOFT_TURN_DEG = 38.0       # 장애물 직전 40m 꺾임이 이 각도 이상이면 코너 바깥쪽 통과를 조금 선호 (도, LJA)
+        self.SOFT_INSIDE_COST = 8.0     # 그때 안쪽 통과에 더하는 비용
+        self.SOFT_CLEAR = 1.5           # 단, 차가 이미 장애물보다 이만큼 안쪽에 있으면 적용하지 않음 (m)
+                                        # (LJA-b10 94.8%: 매번 반반으로 갈림. 바깥 통과 3회 무충돌, 안쪽 통과 1회 충돌)
         self.LEAD_MAX_FRAC = 1.0        # 다음 구간 차선을 미리 따라가는 최대 비율
                                         # (claude-pc-10-v2·11 33.4%: 조향이 첫 구간 차선(0.8)만 보다가 6.9 장애물을 지난 뒤
                                         #  11m 앞 1.92 장애물을 위해 -1.8로 꺾어 76 -> 27~30km/h 감속. 기준 주행도 같은 감속)
@@ -449,9 +455,10 @@ class DrivingClient(DrivingController):
 
         # 가장 가까운 장애물에 대해 한 번 정한 통과 방향을 유지 (8차 주행: 막판에 방향이 뒤집혀 충돌)
         first_d, first_obs = stations[0]
+        cross_dist = max(self.CROSS_DIST, self.cur_speed / 3.6 * self.COMMIT_SEC)
         nearest_m = min(first_obs, key=lambda o: abs(o[0] - to_middle))[0]
         committed_side = 0
-        if (first_d < self.CROSS_DIST and self.commit_m is not None
+        if (first_d < cross_dist and self.commit_m is not None
                 and abs(self.commit_m - nearest_m) < 0.6):
             committed_side = self.commit_side
             # 차가 이미 반대편으로 완전히 넘어가 있으면 고정을 푼다 (claude-13 12.7%: 흔들려 오른쪽으로
@@ -495,6 +502,10 @@ class DrivingClient(DrivingController):
                 if side != 0.0:
                     cost = cost + np.where((lanes - m) * side > 0, self.INSIDE_PASS_COST, 0.0)
                     extra = self.EXIT_OBS_MARGIN
+                elif abs(turn) >= self.SOFT_TURN_DEG:
+                    sgn = 1.0 if turn > 0 else -1.0
+                    if (to_middle - m) * sgn < self.SOFT_CLEAR:
+                        cost = cost + np.where((lanes - m) * sgn > 0, self.SOFT_INSIDE_COST, 0.0)
                 gap = np.abs(lanes - m) - (hw + clearance_extra + extra)
                 over = gap < 0.0
                 hit |= over
@@ -541,7 +552,7 @@ class DrivingClient(DrivingController):
                     sides[round(m, 1)] = 1.0 if path[k] > m else -1.0
         self.plan_side = sides
 
-        if first_d < self.CROSS_DIST:
+        if first_d < cross_dist:
             self.commit_m = nearest_m
             self.commit_side = 1 if best > nearest_m else -1
         else:
