@@ -115,6 +115,14 @@ class DrivingClient(DrivingController):
                                         #  BIG_SHIFT 7로 아예 끈 claude-pc-07은 35.9% 88도 헤어핀 출구에서 71km/h로 과회전해
                                         #  Cylinder59_25 충돌 -> 코너 근처에서는 그대로 두고 직선에서만 끈다)
         self.BIG_SHIFT_SPEED = 85.0
+        # 급코너를 돌면서 바깥쪽 차선으로 나가야 하면 거리와 상관없이 미리 감속 (LJA)
+        # (LJA-b06 64.75%: 옮길 거리가 3.9m라 BIG_SHIFT 4.0에 안 걸려 90km/h로 진입, -14.5m까지 도로 이탈.
+        #  걸렸던 이전 주행들도 같은 곳에서 10.8~12.05m로 페널티 경계 12.25m 직전)
+        self.OUT_LANE_ON = True
+        self.OUT_LANE_TURN = 38.0       # 20m 동안 이 각도 이상 꺾이면 급코너 (도)
+        self.OUT_LANE_MIN = 4.0         # 계획 차선이 코너 바깥쪽으로 이 이상 (m)
+        self.OUT_LANE_DIST = 60.0       # 급코너 시작부터 이 거리 안 장애물의 계획 차선을 본다 (m)
+        self.OUT_LANE_SPEED = 75.0      # 급코너에 들어갈 때 속도 (km/h)
         self.OBS_RANGE_MIN = 30.0       # 장애물을 보기 시작하는 최소 거리 (m)
         self.OBS_RANGE_MAX = 150.0      # 장애물을 보는 최대 거리 (m)
         self.OBS_RANGE_SEC = 3.5        # 속도(m/s) x 이 시간만큼 앞까지 장애물을 본다
@@ -604,6 +612,26 @@ class DrivingClient(DrivingController):
         near_turn = max([abs(a) for a in angles[:5]] or [0.0])
         if abs(target - to_middle) > self.BIG_SHIFT and near_turn >= self.BIG_SHIFT_TURN_DEG:
             cap = min(cap, self.BIG_SHIFT_SPEED)
+        if self.OUT_LANE_ON:
+            cap = min(cap, self.outside_lane_cap(angles))
+        return cap
+
+    def outside_lane_cap(self, angles):
+        """급코너 뒤 계획 차선이 코너 바깥쪽이면, 코너 시작에서 OUT_LANE_SPEED가 되는 속도 상한 (LJA)."""
+        cap = self.MAX_SPEED
+        pts = [0.0] + list(angles)
+        v_in = self.OUT_LANE_SPEED / 3.6
+        for i in range(min(len(pts) - 2, 9)):
+            turn = _angle_diff(pts[i + 2], pts[i])
+            if abs(turn) < self.OUT_LANE_TURN:
+                continue
+            sign = 1.0 if turn > 0 else -1.0
+            start = 10.0 * i
+            for d, lane, obs in self.plan:
+                if start <= d <= start + self.OUT_LANE_DIST:
+                    if -lane * sign >= self.OUT_LANE_MIN:
+                        cap = min(cap, 3.6 * math.sqrt(v_in * v_in + 2.0 * self.BRAKE_DECEL * max(0.0, start - 10.0)))
+                    break
         return cap
 
     def compute_steering(self, speed, to_middle, moving_angle, angles, target, avoid_dist):
