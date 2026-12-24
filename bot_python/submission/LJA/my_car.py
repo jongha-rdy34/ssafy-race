@@ -69,7 +69,7 @@ class DrivingClient(DrivingController):
         self.PP_DAMP = 0.035            # 진행 각도 변화 1도/틱당 줄이는 조향
         self.PP_DAMP_REF_SPEED = 100.0  # 이 속도 위에서는 감쇠 x (속도/이값)^2
         self.PP_DAMP_STRAIGHT_DEG = 8.0 # 60m 안 도로 꺾임이 이 각도 미만인 직선에서만 (도)
-        self.LAT_SPEED_MAX = 8.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(이 값/속도)
+        self.LAT_SPEED_MAX = 6.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(이 값/속도)
                                         # (claude-09 9.8%: 148km/h에서 17도로 비키다 좌우로 흔들려 충돌)
 
         # 주행 라인
@@ -173,11 +173,11 @@ class DrivingClient(DrivingController):
         self.GATE_PRE = 15.0            # 장애물 이만큼 앞부터 (m)
         self.GATE_POST = 5.0            # 장애물 이만큼 뒤까지 간격 유지 (m)
         self.GATE_REG = 1e-6            # 중앙으로 당기는 힘. LINE_REG(0.001)는 직선에서 너무 세서 장애물 직전에야 비킴
-        self.GATE_GAIN = 1.0            # 고속 조향 보정 비율. 0 = 기존 배율, 1 = 로그에서 잰 차 반응(GATE_KAPPA)의 역수
+        self.GATE_GAIN = 0.0            # 고속 조향 보정 비율. 0 = 기존 배율, 1 = 로그에서 잰 차 반응(GATE_KAPPA)의 역수
         self.GATE_KAPPA_V = [50.0, 70.0, 90.0, 115.0, 150.0, 190.0]         # 속도 (km/h)
         self.GATE_KAPPA = [0.090, 0.076, 0.060, 0.046, 0.032, 0.022]        # 조향 1.0일 때 곡률 (1/m), 주행 로그에서 맞춤
-                                        # (LJA-b07 94.2%: 190km/h에서 필요한 조향의 절반만 줘 60m 동안 1m밖에 못 비켜 접촉)
-        self.GATE_OBS_TURN = 45.0       # 통과 라인을 쓸 때는 장애물까지 도로가 이 각도 넘게 꺾여야 65km/h 감속 (도). 기본은 CORNER_OBS_TURN
+                                        # (LJA-b08: 1.0은 과조향. 고속에서 차는 약한 게 아니라 늦게 반응해 11.5·29.5%에서 휘청여 충돌 -> 0)
+        self.GATE_OBS_TURN = 20.0       # 통과 라인을 쓸 때는 장애물까지 도로가 이 각도 넘게 꺾여야 65km/h 감속 (도). 기본은 CORNER_OBS_TURN
         self.GATE_CUT = 0.0             # lookahead 직선이 장애물 간격 안으로 이만큼까지 들어오는 것은 허용 (m)
         self.LINE_GRIP = 16.0           # 경로 곡률 코너 속도의 횡가속도 (m/s^2). CORNER_GRIP과 같은 값. 반경 40m 이상은 FAST_CORNER_GRIP 규칙 그대로
         self.LINE_CHORD = 3             # 곡률은 점 k-3, k, k+3 (30m 현)의 원으로 잰다. 기준 봇의 30m 평균 꺾임과 같은 눈금
