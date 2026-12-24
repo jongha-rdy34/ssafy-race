@@ -72,19 +72,6 @@ class DrivingClient(DrivingController):
         self.LAT_SPEED_MAX = 6.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(이 값/속도)
                                         # (claude-09 9.8%: 148km/h에서 17도로 비키다 좌우로 흔들려 충돌)
 
-        # 통과 방향을 시간으로 고르기 (LJA): 차선 계획(DP)은 옆으로 덜 움직이는 쪽을 고를 뿐 감속은 모른다.
-        #  멀리 있는 장애물의 좌/우 조합마다 곡률 최소 경로의 통과 시간을 계산해, 충분히 빠른 조합이 있으면 그 방향으로 민다
-        #  (LJA-b10 61.2%: 왼쪽으로 가던 차가 -4.24 장애물을 오른쪽으로 지나려고 되돌아오며 170 -> 42km/h)
-        self.SIDE_TIME_ON = True
-        self.SIDE_TIME_GAIN = 0.5       # 이만큼 이상 빨라질 때만 바꾼다 (초)
-        self.SIDE_TIME_MIN = 60.0       # 이보다 가까운 장애물의 방향은 바꾸지 않는다 (m)
-        self.SIDE_TIME_MAX = 150.0      # 이 거리까지의 장애물을 본다 (m)
-        self.SIDE_TIME_COST = 40.0      # 고른 방향의 반대쪽 비용
-        self.SIDE_TIME_GRIP = 14.0      # 시간 계산에 쓰는 횡가속도 (m/s^2)
-        self.SIDE_TIME_TURN = 38.0      # 장애물 20m 뒤까지 20m 동안 이 각도 이상 꺾이는 급코너가 있으면 바꾸지 않는다 (도)
-        self.SIDE_TIME_END = 0.0        # 끝 속도 1m/s를 몇 초로 칠지
-        self.SIDE_TIME_N = 4            # 조합에 넣는 구간 수
-
         # 조향 지연 보상 (LJA): 지금 준 조향은 약 2틱 뒤부터 천천히 듣는다. 그때의 차 위치·방향을 예측해 거기서 조향을 정한다
         #  (LJA-b09 29.3%: 170km/h 완만한 우코너에서 조향이 늦어 1초 동안 2.8m 밀려 장애물 충돌)
         #  차 반응 모델은 주행 로그에서 맞춤: 4틱(0.44초) 뒤 진행 방향 예측 오차 0.6~1.7도 (맞출 때 안 쓴 로그 기준)
@@ -244,7 +231,6 @@ class DrivingClient(DrivingController):
         self.cur_speed = 0.0
         self.inside_obs = {}            # 바깥 통과로 정한 장애물 {to_middle: 코너 방향}
         self.plan = []                  # 차선 계획 [(구간 거리, 차선, 장애물 목록)]
-        self.side_want = {}             # 시간 계산으로 고른 통과 방향 {to_middle: +1 / -1}
         self.plan_side = {}             # 계획에서 정한 장애물 통과 방향 {to_middle: +1 오른쪽 / -1 왼쪽}
 
         #
@@ -284,13 +270,6 @@ class DrivingClient(DrivingController):
         base_line = self.corner_line(angles, lane_limit)
         blockers = self.collect_blockers(obstacles, opponents, speed)
         target, blocked = self.choose_lane(blockers, to_middle, base_line, lane_limit, angles)
-        if self.SIDE_TIME_ON and len(angles) >= 8 and not blocked:
-            try:
-                wps = getattr(sensing_info, "distance_to_way_points", None) or []
-                if self.pick_sides(angles, wps, to_middle, moving_angle, lane_limit, speed):
-                    target, blocked = self.choose_lane(blockers, to_middle, base_line, lane_limit, angles)
-            except Exception:
-                pass
         self.prev_target = target
         target = self.lead_target(target, speed)
 
@@ -500,9 +479,6 @@ class DrivingClient(DrivingController):
             for m, hw in obs_list:
                 if 0.0 < d < self.SIDE_KEEP_DIST and abs(to_middle - m) > 0.3:
                     cost = cost + np.where((lanes - m) * (to_middle - m) < 0, self.SIDE_KEEP_COST, 0.0)
-                want_side = self.side_want.get(round(m, 1), 0.0)
-                if want_side != 0.0:
-                    cost = cost + np.where((lanes - m) * want_side < 0, self.SIDE_TIME_COST, 0.0)
                 plan_side = self.plan_side.get(round(m, 1), 0.0)
                 if plan_side != 0.0 and 0.0 < d < self.PLAN_FLIP_DIST:
                     cost = cost + np.where((lanes - m) * plan_side < 0, self.PLAN_FLIP_COST, 0.0)
@@ -901,78 +877,6 @@ class DrivingClient(DrivingController):
         theta0 = math.radians(_clamp(moving_angle, -60.0, 60.0))
         n = self.line_qp(X, Y, H, to_middle, theta0, lo, hi, reg=self.GATE_REG)
         return self.pack_line(X, Y, H, S, n, lo, hi, to_middle, theta0)
-
-    def pick_sides(self, angles, wp_dists, to_middle, moving_angle, lane_limit, speed):
-        """장애물 좌/우 조합별 통과 시간을 비교해 self.side_want를 정한다. 새로 정했으면 True."""
-        seen = set(round(m, 1) for d, lane, obs in self.plan for m, hw in obs)
-        self.side_want = dict((k, v) for k, v in self.side_want.items() if k in seen)
-        near = [st for st in self.plan if -2.0 < st[0] < self.SIDE_TIME_MAX][:int(self.SIDE_TIME_N)]
-        free = [i for i, st in enumerate(near) if st[0] >= self.SIDE_TIME_MIN
-                and not any(round(m, 1) in self.side_want for m, hw in st[2])]
-        pts = [0.0] + list(angles)
-        sharp = [10.0 * i for i in range(len(pts) - 2)
-                 if abs(_angle_diff(pts[i + 2], pts[i])) >= self.SIDE_TIME_TURN]
-        if sharp:
-            free = [i for i in free if near[i][0] + 20.0 < sharp[0]]
-        if not free:
-            return False
-        X, Y, H, S = self.centerline(angles, wp_dists)
-        theta0 = math.radians(_clamp(moving_angle, -60.0, 60.0))
-        now = [[1 if lane > m else -1 for m, hw in obs] for d, lane, obs in near]
-
-        def line_time(sides):
-            lo = np.full(len(S), -lane_limit)
-            hi = np.full(len(S), lane_limit)
-            for (d, lane, obs), side in zip(near, sides):
-                w = (S >= d - self.GATE_POST) & (S <= d + self.GATE_POST)
-                for (m, hw), sd in zip(obs, side):
-                    need = hw + self.CAR_HALF_WIDTH + self.GATE_MARGIN
-                    if sd > 0:
-                        lo[w] = np.maximum(lo[w], m + need)
-                    else:
-                        hi[w] = np.minimum(hi[w], m - need)
-            if (lo > hi).any():
-                return None
-            n = self.line_qp(X, Y, H, to_middle, theta0, lo, hi, reg=self.GATE_REG)
-            far = S > 15.0
-            if (n[far] < lo[far] - 0.3).any() or (n[far] > hi[far] + 0.3).any():
-                return None
-            q = self.pack_line(X, Y, H, S, n, lo, hi, to_middle, theta0)
-            x, y, L = q["Qx"], q["Qy"], q["L"]
-            K = len(x)
-            v = np.full(K, self.MAX_SPEED / 3.6)
-            i = np.arange(2, K - 2)
-            ax, ay = x[i] - x[i - 2], y[i] - y[i - 2]
-            bx, by = x[i + 2] - x[i], y[i + 2] - y[i]
-            cx, cy = x[i + 2] - x[i - 2], y[i + 2] - y[i - 2]
-            kap = 2.0 * np.abs(ax * by - ay * bx) / (np.hypot(ax, ay) * np.hypot(bx, by) * np.hypot(cx, cy) + 1e-6)
-            v[i] = np.minimum(v[i], np.sqrt(self.SIDE_TIME_GRIP / np.maximum(kap, 1e-5)))
-            ds = np.diff(L)
-            for j in range(K - 2, -1, -1):
-                v[j] = min(v[j], math.sqrt(v[j + 1] ** 2 + 2.0 * self.BRAKE_DECEL * ds[j]))
-            v[0] = min(v[0], max(speed / 3.6, 5.0))
-            for j in range(1, K):
-                v[j] = min(v[j], math.sqrt(v[j - 1] ** 2 + 2.0 * 3.0 * ds[j - 1]))
-            return float((2.0 * ds / (v[1:] + v[:-1])).sum()) - self.SIDE_TIME_END * float(v[-3])
-
-        base = line_time(now)
-        best, pick = None, None
-        for bits in range(1, 2 ** len(free)):
-            sides = [list(x) for x in now]
-            for b, i in enumerate(free):
-                if bits >> b & 1:
-                    go = -sides[i][0]
-                    sides[i] = [go] * len(sides[i])
-            t = line_time(sides)
-            if t is not None and (best is None or t < best):
-                best, pick = t, sides
-        if pick is None or (base is not None and best > base - self.SIDE_TIME_GAIN):
-            return False
-        for i in free:
-            if pick[i] != now[i]:
-                for (m, hw), sd in zip(near[i][2], pick[i]):
-                    self.side_want[round(m, 1)] = float(sd)
-        return True
 
     def gate_look(self, line, speed):
         """차에서 lookahead 점까지 직선으로 가도 장애물 간격을 침범하지 않는 가장 먼 lookahead (m)."""
