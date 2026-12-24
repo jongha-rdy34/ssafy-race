@@ -69,7 +69,7 @@ class DrivingClient(DrivingController):
         self.PP_DAMP = 0.035            # 진행 각도 변화 1도/틱당 줄이는 조향
         self.PP_DAMP_REF_SPEED = 100.0  # 이 속도 위에서는 감쇠 x (속도/이값)^2
         self.PP_DAMP_STRAIGHT_DEG = 8.0 # 60m 안 도로 꺾임이 이 각도 미만인 직선에서만 (도)
-        self.LAT_SPEED_MAX = 6.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(6/속도)
+        self.LAT_SPEED_MAX = 8.0        # 옆으로 옮길 때 횡속도 상한 (m/s). 각도 상한 = asin(이 값/속도)
                                         # (claude-09 9.8%: 148km/h에서 17도로 비키다 좌우로 흔들려 충돌)
 
         # 주행 라인
@@ -169,11 +169,16 @@ class DrivingClient(DrivingController):
         self.GATE_ON = True
         self.GATE_STRAIGHT_DEG = 15.0   # 첫 장애물 GATE_STRAIGHT_PAST m 뒤까지 도로 꺾임이 이 각도 이하인 직선에서만 (도)
         self.GATE_STRAIGHT_PAST = 15.0
-        self.GATE_MARGIN = 0.6          # 장애물 옆 여유 간격 (m). 차 폭·장애물 폭은 따로 더함
+        self.GATE_MARGIN = 1.0          # 장애물 옆 여유 간격 (m). 차 폭·장애물 폭은 따로 더함
         self.GATE_PRE = 15.0            # 장애물 이만큼 앞부터 (m)
         self.GATE_POST = 5.0            # 장애물 이만큼 뒤까지 간격 유지 (m)
         self.GATE_REG = 1e-6            # 중앙으로 당기는 힘. LINE_REG(0.001)는 직선에서 너무 세서 장애물 직전에야 비킴
-        self.GATE_CUT = 0.4             # lookahead 직선이 장애물 간격 안으로 이만큼까지 들어오는 것은 허용 (m)
+        self.GATE_GAIN = 1.0            # 고속 조향 보정 비율. 0 = 기존 배율, 1 = 로그에서 잰 차 반응(GATE_KAPPA)의 역수
+        self.GATE_KAPPA_V = [50.0, 70.0, 90.0, 115.0, 150.0, 190.0]         # 속도 (km/h)
+        self.GATE_KAPPA = [0.090, 0.076, 0.060, 0.046, 0.032, 0.022]        # 조향 1.0일 때 곡률 (1/m), 주행 로그에서 맞춤
+                                        # (LJA-b07 94.2%: 190km/h에서 필요한 조향의 절반만 줘 60m 동안 1m밖에 못 비켜 접촉)
+        self.GATE_OBS_TURN = 45.0       # 통과 라인을 쓸 때는 장애물까지 도로가 이 각도 넘게 꺾여야 65km/h 감속 (도). 기본은 CORNER_OBS_TURN
+        self.GATE_CUT = 0.0             # lookahead 직선이 장애물 간격 안으로 이만큼까지 들어오는 것은 허용 (m)
         self.LINE_GRIP = 16.0           # 경로 곡률 코너 속도의 횡가속도 (m/s^2). CORNER_GRIP과 같은 값. 반경 40m 이상은 FAST_CORNER_GRIP 규칙 그대로
         self.LINE_CHORD = 3             # 곡률은 점 k-3, k, k+3 (30m 현)의 원으로 잰다. 기준 봇의 30m 평균 꺾임과 같은 눈금
         self.LINE_SPEED_FROM = 4        # 곡률을 보는 첫 점 (점 4 = 20m 앞 중심, 5~35m 현)
@@ -263,6 +268,7 @@ class DrivingClient(DrivingController):
 
         # 장애물 없는 구간: 레이싱 라인으로 조향·속도 (LJA). 계산에 실패하면 아래 기존 방식
         line = None
+        turn_limit = self.CORNER_OBS_TURN
         if (self.LINE_ON and not blockers and len(angles) >= 4
                 and getattr(sensing_info, "moving_forward", True)
                 and not any(d < self.LINE_CLEAR_DIST for d, m in obs_all)):
@@ -302,7 +308,7 @@ class DrivingClient(DrivingController):
                 keep = self.pack_line(gate["X"], gate["Y"], gate["H"], gate["S"], np.full(len(gate["S"]), to_middle),
                                       gate["lo"], gate["hi"], to_middle, gate["theta0"])
                 steering, target, _shift = self.steer_line(speed, moving_angle, angles, gate, keep, None,
-                                                           look=self.gate_look(gate, speed))
+                                                           look=self.gate_look(gate, speed), gain=self.GATE_GAIN)
             else:
                 steering = self.compute_steering(speed, to_middle, moving_angle, angles, target, avoid_dist)
 
@@ -312,10 +318,14 @@ class DrivingClient(DrivingController):
             if self.FAR_OBS_CORNER:
                 obs_corner = [(d, m) for d, m in obs_all if not self.far_from_plan(d, m, angles, to_middle)]
             target_speed = self.compute_target_speed(speed, angles, obs_near, obs_corner)
+            if gate is not None:
+                target_speed = min(target_speed, self.line_speed(gate, obs_corner))
+                turn_limit = self.GATE_OBS_TURN
         if blocked:
             target_speed = min(target_speed, self.OBS_SPEED_CAP)
         target_speed = min(target_speed, self.path_speed_cap(blockers, to_middle, speed))
-        target_speed = min(target_speed, self.avoid_speed_cap(blockers, angles, to_middle, target, moving_angle))
+        target_speed = min(target_speed, self.avoid_speed_cap(blockers, angles, to_middle, target, moving_angle,
+                                                              turn_limit))
         throttle, brake = self.speed_control(speed, target_speed)
 
         # 4) 역주행 처리: 뒤로 돈 채 전진 중이면 크게 돌아 정방향으로
@@ -588,7 +598,7 @@ class DrivingClient(DrivingController):
                     cap = min(cap, max(self.PATH_SLOW_BASE, v_ok * 3.6))
         return cap
 
-    def avoid_speed_cap(self, blockers, angles, to_middle, target, moving_angle):
+    def avoid_speed_cap(self, blockers, angles, to_middle, target, moving_angle, turn_limit=20.0):
         """회피가 어려운 상황에서 미리 감속.
         - 장애물 바로 앞에 큰 코너가 있으면 (9차: 코너 출구 장애물에 반복 충돌)
         - 옆으로 크게 비켜야 하면 (9차: 90km/h 이상에서 크게 비키다 가장자리 이탈)"""
@@ -605,7 +615,7 @@ class DrivingClient(DrivingController):
             if upto < 1:
                 continue
             turn = max(abs(_angle_diff(angles[i], angles[0])) for i in range(upto + 1))
-            if turn > self.CORNER_OBS_TURN and not (
+            if turn > turn_limit and not (
                     self.FAR_OBS_AVOID and self.far_from_plan(d, m, angles, to_middle)):
                 allowed = math.sqrt(v_obs * v_obs + 2.0 * self.CORNER_OBS_DECEL * max(0.0, d - self.CORNER_OBS_BUFFER))
                 cap = min(cap, allowed * 3.6)
@@ -830,7 +840,17 @@ class DrivingClient(DrivingController):
             i = np.nonzero((S > 0.0) & (S < look))[0]
             if len(i) == 0:
                 break
-            chord = n[0] + (np.interp(look, S, n) - n[0]) * S[i] / look
+            # 직선(차 -> lookahead 점)이 각 지점의 도로 법선과 만나는 옆 거리
+            qx, qy = line["Qx"], line["Qy"]
+            ex = np.interp(look, S, qx) - qx[0]
+            ey = np.interp(look, S, qy) - qy[0]
+            c_h, s_h = np.cos(line["H"][i]), np.sin(line["H"][i])
+            den = ex * c_h + ey * s_h
+            if (den < 1e-3).any():
+                look -= 2.5
+                continue
+            rx, ry = line["X"][i] - qx[0], line["Y"][i] - qy[0]
+            chord = (rx * ey - ry * ex) / den
             if (chord >= np.minimum(line["lo"][i], n[i]) - self.GATE_CUT).all() and (
                     chord <= np.maximum(line["hi"][i], n[i]) + self.GATE_CUT).all():
                 break
@@ -844,7 +864,7 @@ class DrivingClient(DrivingController):
         return {"X": X, "Y": Y, "H": H, "S": S, "n": n, "lo": lo, "hi": hi, "n0": n0, "theta0": theta0,
                 "Qx": Qx, "Qy": Qy, "L": L}
 
-    def steer_line(self, speed, moving_angle, angles, line, free, avoid_dist, look=None):
+    def steer_line(self, speed, moving_angle, angles, line, free, avoid_dist, look=None, gain=0.0):
         """경로 위 lookahead 점으로 pure pursuit. 반환: (steering, 그 점의 옆 거리, 장애물 때문에 라인에서 벗어난 거리).
         옆으로 옮기는 각도 상한(asin(6/속도))은 장애물 때문에 라인에서 벗어나는 만큼에만 건다
         (라인 자체는 곡률 최소라 부드럽다. claude-04: 상한 없이 비키면 140km/h에서 24도로 꺾여 벽까지)."""
@@ -870,7 +890,11 @@ class DrivingClient(DrivingController):
         alpha = want - math.radians(moving_angle)
         dist = math.hypot(px - x0, py - y0)
         curvature = 2.0 * math.sin(alpha) / max(dist, 1.0)
-        steering = curvature * (self.PP_S0 + self.PP_SV * speed)
+        scale = self.PP_S0 + self.PP_SV * speed
+        if gain > 0.0:
+            real = 1.0 / float(np.interp(speed, self.GATE_KAPPA_V, self.GATE_KAPPA))
+            scale += gain * max(0.0, real - scale)
+        steering = curvature * scale
         steering = self.damp_steer(steering, speed, moving_angle, angles)
         target = _interp(look, line["L"], line["n"])
         shift = abs(target - _interp(look, free["L"], free["n"]))
